@@ -36,7 +36,7 @@ struct SettingsView: View {
 
             Section {
                 Toggle("Gentle pace", isOn: $preferences.gentlePace)
-                Stepper("Downloads at a time: \(preferences.concurrentDownloads)", value: $preferences.concurrentDownloads, in: 1...6)
+                Stepper("Downloads at a time: \(preferences.concurrentDownloads)", value: $preferences.concurrentDownloads, in: 1...8)
             } header: {
                 Text("Speed")
             } footer: {

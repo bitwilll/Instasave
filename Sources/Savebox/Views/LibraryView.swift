@@ -1,5 +1,4 @@
 import SwiftUI
-import AVKit
 import SaveboxCore
 
 struct OpenPost: Identifiable, Equatable {
@@ -22,6 +21,12 @@ struct LibraryView: View {
         .toolbar { LibraryToolbar() }
         .sheet(item: $model.openPost) { open in
             PostDetailView(open: open)
+        }
+        .sheet(isPresented: $model.showFolderChooser) {
+            OfflineFoldersSheet()
+        }
+        .sheet(item: $model.openRemote) { open in
+            RemotePostView(open: open)
         }
     }
 }
@@ -52,8 +57,16 @@ struct LibraryToolbar: ToolbarContent {
                 if let account = model.account {
                     Text("Logged in as @\(account.username)")
                 }
-                Button("Back Up and Re-check Everything") { model.startBackup(mode: .full) }
-                    .disabled(model.isBackingUp)
+                Button("Choose Offline Folders…") { model.chooseFolders() }
+                Button("Sort Downloads into Folders") { model.sortDownloadsIntoFolders() }
+                    .disabled(model.isBackingUp || model.sorting != nil)
+                Button("Sync and Re-check Everything") { model.startBackup(mode: .full) }
+                    .disabled(model.isBackingUp || model.keptCollectionIDs.isEmpty)
+                Button("Retry Failed Downloads") {
+                    model.selection = AppModel.failedSelection
+                    model.retryFailed()
+                }
+                .disabled(model.isRetrying || model.failedPostIDs.isEmpty)
                 Divider()
                 Button("Log Out") { model.logOut() }
             } label: {
@@ -62,6 +75,15 @@ struct LibraryToolbar: ToolbarContent {
             .help("Account")
 
             if model.isBackingUp {
+                if !model.isRetrying {
+                    Button {
+                        model.chooseFolders()
+                    } label: {
+                        Label("Add Folders", systemImage: "checklist")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("Choose more folders to download. They join the sync that is running.")
+                }
                 Button {
                     model.stopBackup()
                 } label: {
@@ -69,15 +91,39 @@ struct LibraryToolbar: ToolbarContent {
                         .labelStyle(.titleAndIcon)
                 }
                 .disabled(model.isStopping)
-                .help("Stop the backup. Nothing downloaded is lost.")
+                .help("Stop. Nothing downloaded is lost.")
             } else {
                 Button {
-                    model.startBackup()
+                    model.refresh()
                 } label: {
-                    Label("Back Up Now", systemImage: "arrow.down.circle")
-                        .labelStyle(.titleAndIcon)
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                .help("Download everything new from your saved posts")
+                .help("Read your folders and their counts from Instagram again. Nothing is downloaded.")
+                .disabled(model.refreshingCollections)
+                if model.keptCollectionIDs.isEmpty {
+                    Button {
+                        model.chooseFolders()
+                    } label: {
+                        Label("Choose Folders", systemImage: "checklist")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("Choose which saved folders to download to this Mac")
+                } else {
+                    Button {
+                        model.chooseFolders()
+                    } label: {
+                        Label("Folders", systemImage: "checklist")
+                    }
+                    .help("Choose which saved folders to keep on this Mac")
+                    Button {
+                        model.startBackup()
+                    } label: {
+                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("Check the folders you keep on this Mac and download only what isn't here yet. Posts already downloaded are left as they are.")
+                    .disabled(model.sorting != nil)
+                }
             }
         }
     }
@@ -90,8 +136,10 @@ struct SidebarView: View {
 
     var body: some View {
         let collections = model.manifest?.collections ?? []
-        let current = collections.filter { !$0.deletedRemotely }
-        let gone = collections.filter(\.deletedRemotely)
+        let saved = collections.filter { !$0.kind.isStories }
+        let current = saved.filter { !$0.deletedRemotely }
+        let gone = saved.filter(\.deletedRemotely)
+        let stories = collections.filter(\.kind.isStories)
         List(selection: $model.selection) {
             Section("Saved") {
                 if current.isEmpty {
@@ -99,13 +147,32 @@ struct SidebarView: View {
                         .tag(RemoteCollection.allPostsID)
                 }
                 ForEach(current) { record in
-                    CollectionRow(record: record).tag(record.id)
+                    CollectionRow(record: record)
+                        // Unsorted is part of All Posts: shown just under it, set in.
+                        .padding(.leading, record.kind == .others ? 16 : 0)
+                        .tag(record.id)
+                }
+            }
+            if !model.failedPostIDs.isEmpty || model.selection == AppModel.failedSelection {
+                Section("Needs Attention") {
+                    FailedRow().tag(AppModel.failedSelection)
                 }
             }
             if !gone.isEmpty {
                 Section("Removed on Instagram") {
                     ForEach(gone) { record in
                         CollectionRow(record: record).tag(record.id)
+                    }
+                }
+            }
+            if !stories.isEmpty {
+                Section("Stories") {
+                    ForEach(stories) { record in
+                        CollectionRow(record: record)
+                            // Each highlight and month is shown under its section, set in.
+                            .padding(.leading, record.kind == .highlight || record.kind == .storyMonth ? 16 : 0)
+                            .opacity(record.deletedRemotely ? 0.6 : 1)
+                            .tag(record.id)
                     }
                 }
             }
@@ -125,22 +192,83 @@ struct CollectionRow: View {
                 Text(record.kind == .allPosts ? "All Posts" : record.name)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(savedCount.formatted())
+                Text(countText)
                     .monospacedDigit()
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if record.keepOffline == true {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(.green)
+                        .imageScale(.small)
+                        .help("Kept on this Mac")
+                }
             }
         } icon: {
-            Image(systemName: record.kind == .allPosts ? "bookmark" : "folder")
+            Image(systemName: Self.symbol(for: record.kind))
         }
         .contextMenu {
+            if record.keepOffline == true {
+                Button("Stop Keeping on This Mac") { model.setKeepOffline(record, false) }
+            } else {
+                Button("Download This Folder") { model.setKeepOffline(record, true, startNow: true) }
+            }
             Button("Show in Finder") { model.revealCollection(record) }
         }
     }
 
     private var savedCount: Int {
-        guard let posts = model.manifest?.posts else { return 0 }
-        return record.allPostIDs.reduce(0) { $0 + ((posts[$1]?.files.isEmpty == false) ? 1 : 0) }
+        model.folderCounts[record.id] ?? 0
+    }
+
+    /// Posts on the Mac, and how many Instagram holds when that is known and more.
+    private var countText: String {
+        let saved = savedCount
+        guard let remote = record.remoteCount, remote > saved else { return saved.formatted() }
+        return "\(saved.formatted()) / \(remote.formatted())"
+    }
+
+    static func symbol(for kind: CollectionKind) -> String {
+        switch kind {
+        case .allPosts: return "bookmark"
+        case .named: return "folder"
+        case .others: return "tray"
+        case .highlights: return "sparkles"
+        case .highlight: return "circle.dashed"
+        case .storyArchive: return "archivebox"
+        case .storyMonth: return "calendar"
+        }
+    }
+}
+
+/// The sidebar entry for posts that could not be downloaded.
+struct FailedRow: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Label {
+            HStack(spacing: 6) {
+                Text("Failed to Download")
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !model.failedPostIDs.isEmpty {
+                    Text(model.failedPostIDs.count.formatted())
+                        .monospacedDigit()
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(.red, in: Capsule())
+                }
+            }
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .symbolRenderingMode(.multicolor)
+                .foregroundStyle(.red)
+        }
+        .contextMenu {
+            Button("Try All Again") { model.retryFailed() }
+                .disabled(model.isRetrying || model.retryablePostIDs.isEmpty)
+        }
     }
 }
 
@@ -168,10 +296,9 @@ struct AccountFooter: View {
     }
 
     private var summary: String {
-        guard let manifest = model.manifest else { return "" }
-        let saved = manifest.posts.values.filter { !$0.files.isEmpty }.count
-        let bytes = ByteCountFormatter.string(fromByteCount: manifest.totalBytes, countStyle: .file)
-        return "\(saved.formatted()) posts · \(bytes)"
+        guard model.manifest != nil else { return "" }
+        let totals = model.downloadedTotals
+        return "\(totals.posts.formatted()) posts · \(ByteCountFormatter.string(fromByteCount: totals.bytes, countStyle: .file))"
     }
 }
 
@@ -198,19 +325,27 @@ struct DetailView: View {
 
     var body: some View {
         if let manifest = model.manifest {
-            if manifest.collections.isEmpty && !model.isBackingUp {
+            if model.selection == AppModel.failedSelection {
+                FailedDownloadsView(manifest: manifest)
+            } else if manifest.collections.isEmpty && !model.isBackingUp {
                 ContentUnavailableView {
-                    Label("Nothing backed up yet", systemImage: "tray.and.arrow.down")
+                    Label("Nothing downloaded yet", systemImage: "tray.and.arrow.down")
                 } description: {
-                    Text("Savebox will find All Posts and each of your collections, and download every photo and video to \(preferences.backupFolder.path.abbreviatingHome).")
+                    Text("Choose which of your saved folders to keep on this Mac. Only those are downloaded, each into its own folder in \(preferences.backupFolder.path.abbreviatingHome).")
                 } actions: {
-                    Button("Back Up Now") { model.startBackup() }
+                    Button("Choose Folders…") { model.chooseFolders() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 }
                 .navigationTitle("Savebox")
             } else if let collection = manifest.collection(model.selection ?? RemoteCollection.allPostsID) ?? manifest.collections.first {
-                CollectionGrid(collection: collection, manifest: manifest)
+                if collection.kind == .highlights || collection.kind == .storyArchive {
+                    StorySectionView(record: collection)
+                        .id(collection.id)
+                } else {
+                    CollectionGrid(collection: collection, manifest: manifest)
+                        .id(collection.id)
+                }
             } else {
                 ContentUnavailableView("Looking for your saved posts…", systemImage: "magnifyingglass")
                     .navigationTitle("Savebox")
@@ -226,61 +361,113 @@ struct CollectionGrid: View {
     let collection: CollectionRecord
     let manifest: LibraryManifest
     @EnvironmentObject private var model: AppModel
+    /// What is shown: the posts on this Mac, or the folder as it is on Instagram (not downloaded).
+    @State private var source: Source?
+
+    enum Source: Hashable { case mac, instagram }
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 230), spacing: 6)]
 
     var body: some View {
         let title = collection.kind == .allPosts ? "All Posts" : collection.name
-        Group {
-            if collection.allPostIDs.isEmpty {
-                if model.isBackingUp {
-                    ContentUnavailableView {
-                        Label("Looking through \(title)…", systemImage: "magnifyingglass")
-                    } description: {
-                        Text("Posts appear here as they are found.")
-                    }
-                } else {
-                    ContentUnavailableView("No posts in this collection", systemImage: "bookmark", description: Text("Nothing is saved in \(title) on Instagram."))
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        header
-                        LazyVGrid(columns: columns, spacing: 6) {
-                            ForEach(collection.postIDs, id: \.self) { id in
-                                tile(id)
-                            }
-                        }
-                        if !collection.removedPostIDs.isEmpty {
-                            Text("No longer in this collection on Instagram — kept in your backup")
-                                .font(.headline)
+        let shown = source ?? ((model.folderCounts[collection.id] ?? 0) > 0 ? .mac : .instagram)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                header(shown)
+                if shown == .instagram {
+                    RemoteGrid(record: collection)
+                } else if collection.allPostIDs.isEmpty {
+                    VStack(spacing: 12) {
+                        if model.isBackingUp, collection.keepOffline == true {
+                            ProgressView("Looking through \(title)…")
+                        } else {
+                            Text("Nothing from \(title) is on this Mac yet.")
                                 .foregroundStyle(.secondary)
-                                .padding(.top, 14)
-                            LazyVGrid(columns: columns, spacing: 6) {
-                                ForEach(collection.removedPostIDs, id: \.self) { id in
-                                    tile(id)
+                            Text(notDownloadedText(title))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            HStack {
+                                Button("View on Instagram") { source = .instagram }
+                                if collection.keepOffline != true {
+                                    Button("Download This Folder") { model.setKeepOffline(collection, true, startNow: true) }
+                                        .buttonStyle(.borderedProminent)
                                 }
                             }
                         }
                     }
-                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 6) {
+                        ForEach(collection.postIDs, id: \.self) { id in
+                            tile(id)
+                        }
+                    }
+                    if !collection.removedPostIDs.isEmpty {
+                        Text("No longer in this collection on Instagram — kept in your backup")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 14)
+                        LazyVGrid(columns: columns, spacing: 6) {
+                            ForEach(collection.removedPostIDs, id: \.self) { id in
+                                tile(id)
+                            }
+                        }
+                    }
                 }
             }
+            .padding(16)
         }
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
     }
 
-    private var header: some View {
+    private func header(_ shown: Source) -> some View {
         HStack(spacing: 10) {
+            Picker("Show", selection: Binding(get: { shown }, set: { source = $0 })) {
+                Text("On this Mac").tag(Source.mac)
+                Text("On Instagram").tag(Source.instagram)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .help("On Instagram shows the folder without downloading it")
+            if shown == .instagram {
+                Button {
+                    model.reloadBrowse(collection)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Load again from Instagram")
+            }
             if collection.deletedRemotely {
-                Label("This collection was deleted on Instagram. Your copy is kept.", systemImage: "exclamationmark.triangle")
+                Label("Deleted on Instagram. Your copy is kept.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
-            } else if let synced = collection.lastSyncedAt {
+            } else if shown == .mac, let synced = collection.lastSyncedAt {
                 Text("Checked \(synced.formatted(.relative(presentation: .named)))")
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if collection.keepOffline == true {
+                Menu {
+                    Button("Stop Keeping on This Mac") { model.setKeepOffline(collection, false) }
+                } label: {
+                    Label("Kept on this Mac", systemImage: "arrow.down.circle.fill")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Sync downloads this folder's posts that aren't on this Mac yet")
+            } else {
+                Button {
+                    model.setKeepOffline(collection, true, startNow: true)
+                } label: {
+                    Label("Download This Folder", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.borderless)
+                .help(model.isBackingUp ? "Downloads this folder too, alongside the sync that is running" : "Download this folder and keep it on this Mac")
+            }
             Button {
                 model.revealCollection(collection)
             } label: {
@@ -291,10 +478,26 @@ struct CollectionGrid: View {
         .font(.callout)
     }
 
+    private func notDownloadedText(_ title: String) -> String {
+        switch collection.kind {
+        case .others:
+            return "Unsorted holds saved posts that are in none of your collections. Downloading it lists All Posts to find them."
+        case .highlight:
+            return "Download it to keep this highlight's stories in their own folder."
+        case .storyMonth:
+            return "Download it to keep this month's archived stories in their own folder."
+        default:
+            if let count = collection.remoteCount {
+                return "Instagram has \(count.formatted()) posts in \(title). View them here without downloading, or download the folder."
+            }
+            return "View it here without downloading, or download the folder."
+        }
+    }
+
     private func tile(_ id: String) -> some View {
         let record = manifest.posts[id]
         let url = record.flatMap { model.fileURL(for: $0, in: collection) }
-        return PostTile(record: record, url: url) {
+        return PostTile(record: record, url: url, retry: { model.retryFailed([$0]) }) {
             if record?.files.isEmpty == false {
                 model.openPost = OpenPost(postID: id, collectionID: collection.id)
             }
@@ -302,17 +505,35 @@ struct CollectionGrid: View {
     }
 
     private var subtitle: String {
-        let saved = collection.allPostIDs.filter { manifest.posts[$0]?.files.isEmpty == false }.count
-        let bytes = collection.allPostIDs.reduce(Int64(0)) { $0 + (manifest.posts[$1]?.byteCount ?? 0) }
-        var text = "\(saved.formatted()) of \(collection.allPostIDs.count.formatted()) posts saved"
-        if bytes > 0 { text += " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+        let saved = model.folderCounts[collection.id] ?? 0
+        let total = max(collection.allPostIDs.count, collection.remoteCount ?? 0)
+        var text = "\(saved.formatted()) of \(total.formatted()) on this Mac"
+        if saved > 0 {
+            let bytes = collection.allPostIDs.reduce(Int64(0)) { $0 + (manifest.posts[$1]?.byteCount ?? 0) }
+            text += " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }
         return text
+    }
+}
+
+/// The red mark on a post that could not be downloaded.
+struct FailedTag: View {
+    var text = "Failed"
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(.red, in: Capsule())
     }
 }
 
 struct PostTile: View {
     let record: PostRecord?
     let url: URL?
+    var retry: ((String) -> Void)?
     let open: () -> Void
     @State private var image: NSImage?
     @State private var hovering = false
@@ -329,18 +550,35 @@ struct PostTile: View {
                             .scaledToFill()
                     } else if url == nil {
                         VStack(spacing: 6) {
-                            Image(systemName: record?.unavailableReason == nil ? "arrow.down.circle.dotted" : "xmark.circle")
+                            Image(systemName: record?.downloadFailure != nil ? "exclamationmark.triangle.fill"
+                                  : record?.unavailableReason == nil ? "arrow.down.circle.dotted" : "xmark.circle")
                                 .font(.title2)
-                            Text(record?.unavailableReason ?? "Not downloaded yet")
+                                .foregroundStyle(record?.downloadFailure != nil ? Color.red : Color.secondary)
+                            Text(record?.downloadFailure != nil ? "Failed to download" : record?.unavailableReason ?? "Not downloaded yet")
                                 .font(.caption)
                                 .multilineTextAlignment(.center)
                         }
                         .foregroundStyle(.secondary)
                         .padding(8)
+                        .help(record?.failureText ?? "")
                     }
                 }
             }
             .overlay(alignment: .topTrailing) { badge }
+            .overlay(alignment: .topLeading) {
+                // Some of the post's files are here, but not all of them.
+                if url != nil, let failure = record?.downloadFailure {
+                    FailedTag()
+                        .padding(6)
+                        .help(failure.reason)
+                }
+            }
+            .overlay {
+                if record?.downloadFailure != nil {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.red.opacity(0.8), lineWidth: 2)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if hovering, let record {
                     Text("@\(record.post.username)")
@@ -369,6 +607,9 @@ struct PostTile: View {
                 }
                 if let link = record?.post.permalink {
                     Button("Open on Instagram") { NSWorkspace.shared.open(link) }
+                }
+                if let record, record.downloadFailure != nil, let retry {
+                    Button("Try Download Again") { retry(record.id) }
                 }
                 if let caption = record?.post.caption {
                     Button("Copy Caption") {
@@ -406,7 +647,6 @@ struct PostDetailView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var index = 0
-    @State private var player: AVPlayer?
 
     var body: some View {
         let manifest = model.manifest
@@ -417,12 +657,8 @@ struct PostDetailView: View {
                 Color.black
                 if let record, let collection, let url = model.fileURL(for: record, in: collection, index: index) {
                     if record.files[index].kind == .video {
-                        VideoPlayer(player: player)
-                            .task(id: url) {
-                                let next = AVPlayer(url: url)
-                                player = next
-                                next.play()
-                            }
+                        VideoPane(url: url, link: record.post.permalink)
+                            .id(url)
                     } else if let image = NSImage(contentsOf: url) {
                         Image(nsImage: image)
                             .resizable()
@@ -495,8 +731,6 @@ struct PostDetailView: View {
             .padding(18)
             .frame(width: 320, height: 620)
         }
-        .onDisappear { player?.pause() }
-        .onChange(of: index) { player?.pause() }
     }
 
     private func arrow(_ symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -532,7 +766,7 @@ struct StatusBar: View {
                 }
                 .frame(width: 160)
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(model.isStopping ? "Stopping…" : phase(progress.phase, now: context.date))
+                    Text(model.isStopping ? "Stopping…" : model.isRetrying && progress.phase == .downloading ? "Trying failed posts again…" : phase(progress.phase, now: context.date))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
@@ -540,12 +774,33 @@ struct StatusBar: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            } else if let sorting = model.sorting {
+                ProgressView(value: sorting.total > 0 ? Double(sorting.done) / Double(sorting.total) : 0)
+                    .frame(width: 160)
+                Text("Sorting downloads into folders…")
+                Spacer(minLength: 8)
+                if sorting.total > 0 {
+                    Text("\(sorting.done.formatted()) of \(sorting.total.formatted()) posts")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            } else if model.refreshingCollections {
+                ProgressView().controlSize(.small)
+                Text("Refreshing from Instagram…")
+                Spacer()
+            } else if let message = model.lastSortMessage {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text(message).lineLimit(1)
+                Spacer()
+                failedChip
             } else {
-                Image(systemName: model.manifest?.lastBackupAt == nil ? "clock" : "checkmark.circle.fill")
-                    .foregroundStyle(model.manifest?.lastBackupAt == nil ? Color.secondary : Color.green)
+                let someFailed = (model.lastSummary?.postsFailed ?? 0) > 0
+                Image(systemName: someFailed ? "exclamationmark.triangle.fill" : model.manifest?.lastBackupAt == nil ? "clock" : "checkmark.circle.fill")
+                    .foregroundStyle(someFailed ? Color.orange : model.manifest?.lastBackupAt == nil ? Color.secondary : Color.green)
                 Text(idleText)
                     .lineLimit(1)
                 Spacer()
+                failedChip
             }
         }
         .font(.callout)
@@ -555,10 +810,26 @@ struct StatusBar: View {
         .overlay(alignment: .top) { Divider() }
     }
 
+    /// A reminder that some posts failed; clicking it opens them.
+    @ViewBuilder private var failedChip: some View {
+        if !model.failedPostIDs.isEmpty, model.selection != AppModel.failedSelection {
+            Button {
+                model.selection = AppModel.failedSelection
+            } label: {
+                Label("\(model.failedPostIDs.count.formatted()) failed to download", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.borderless)
+            .help("Show the posts that could not be downloaded")
+        }
+    }
+
     private func phase(_ phase: BackupProgress.Phase, now: Date) -> String {
         switch phase {
         case .preparing: return "Getting ready…"
-        case .listing(let name): return "Looking through \(name == "All Posts" ? "All Posts" : "“\(name)”")…"
+        case .listing(let name):
+            // Several folders at once read better without the quotes.
+            return "Looking through \(name == "All Posts" || name.contains(" and ") ? name : "“\(name)”")…"
         case .downloading: return "Downloading…"
         case .finishing: return "Finishing up…"
         case .waiting(let until, let reason):
@@ -587,14 +858,115 @@ struct StatusBar: View {
     private var idleText: String {
         if let summary = model.lastSummary {
             if summary.cancelled {
-                return "Backup stopped — \(summary.filesDownloaded.formatted()) new files saved. Back up again to continue."
+                return "Sync stopped — \(summary.filesDownloaded.formatted()) new files saved. Sync again to continue."
             }
             let size = ByteCountFormatter.string(fromByteCount: summary.bytesDownloaded, countStyle: .file)
+            if summary.postsFailed > 0 {
+                return "Sync finished — \(summary.filesDownloaded.formatted()) new files, \(summary.postsFailed.formatted()) post\(summary.postsFailed == 1 ? "" : "s") failed to download."
+            }
             return summary.filesDownloaded == 0
-                ? "Up to date — checked \(summary.postsFound.formatted()) posts."
-                : "Backup complete — \(summary.filesDownloaded.formatted()) new files (\(size))."
+                ? "Up to date — checked \(summary.postsFound.formatted()) posts, nothing new to download."
+                : "Sync complete — \(summary.filesDownloaded.formatted()) new files (\(size)). Posts already on this Mac were not downloaded again."
         }
-        guard let last = model.manifest?.lastBackupAt else { return "Not backed up yet." }
-        return "Last backed up \(last.formatted(.relative(presentation: .named)))."
+        if model.keptCollectionIDs.isEmpty { return "No folders kept on this Mac yet. Choose the ones to download." }
+        guard let last = model.manifest?.lastBackupAt else { return "Not downloaded yet." }
+        return "Last updated \(last.formatted(.relative(presentation: .named)))."
+    }
+}
+
+// MARK: - Choosing folders
+
+/// Chooses which saved folders are kept on this Mac. Nothing is downloaded except these.
+struct OfflineFoldersSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen: Set<String> = []
+    @State private var loaded = false
+
+    var body: some View {
+        let collections = (model.manifest?.collections ?? []).filter { !$0.deletedRemotely }
+        let named = collections.filter { $0.kind == .named }
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Choose folders to keep on this Mac")
+                    .font(.title2.weight(.semibold))
+                Text("Only these are downloaded, each into its own folder. A post in several folders is stored once; the other copies take no extra space.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(20)
+            Divider()
+            List {
+                Section("Your collections") {
+                    if named.isEmpty {
+                        HStack(spacing: 8) {
+                            if model.refreshingCollections { ProgressView().controlSize(.small) }
+                            Text(model.refreshingCollections ? "Reading your collections from Instagram…" : "No collections found.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(named) { record in
+                        row(record.name, detail: record.remoteCount.map { "\($0.formatted()) posts" }, symbol: "folder", id: record.id)
+                    }
+                }
+                Section("Stories") {
+                    if collections.contains(where: { $0.id == RemoteCollection.highlightsID }) {
+                        row("Highlights", detail: "Every story highlight, each in its own folder.", symbol: "sparkles", id: RemoteCollection.highlightsID)
+                    }
+                    if collections.contains(where: { $0.id == RemoteCollection.storyArchiveID }) {
+                        row("Story Archive", detail: "Your archived stories, one folder per month.", symbol: "archivebox", id: RemoteCollection.storyArchiveID)
+                    }
+                }
+                Section("More") {
+                    row(LibraryNaming.unsortedName, detail: "Saved posts in no collection. Finding them means listing All Posts, which takes a while for a large account.", symbol: "tray", id: RemoteCollection.othersID)
+                    if let all = collections.first(where: { $0.kind == .allPosts }) {
+                        row("All Posts", detail: (all.remoteCount.map { "Everything you've saved: \($0.formatted()) posts. " } ?? "Everything you've saved. ") + "Needs the most space.", symbol: "bookmark", id: all.id)
+                    }
+                }
+            }
+            .listStyle(.inset)
+            Divider()
+            HStack {
+                Button("Select All Collections") { chosen.formUnion(named.map(\.id)) }
+                    .disabled(named.isEmpty)
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(chosen.isEmpty ? "Keep None" : "Download \(chosen.count) Folder\(chosen.count == 1 ? "" : "s")") {
+                    model.keepOffline(chosen, startNow: !chosen.isEmpty)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(16)
+        }
+        .frame(width: 520, height: 600)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            chosen = model.keptCollectionIDs
+        }
+    }
+
+    private func row(_ title: String, detail: String?, symbol: String, id: String) -> some View {
+        Toggle(isOn: Binding(
+            get: { chosen.contains(id) },
+            set: { if $0 { chosen.insert(id) } else { chosen.remove(id) } }
+        )) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .toggleStyle(.checkbox)
+        .padding(.vertical, 2)
     }
 }

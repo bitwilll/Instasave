@@ -110,14 +110,29 @@ final class WebSession: NSObject, ObservableObject {
         await refreshFromCookies()
     }
 
+    /// Signs Savebox's web views out of Facebook only (the Instagram session is left alone), so
+    /// the next "Log in with Facebook" asks which Facebook account to use instead of reusing the
+    /// last one without showing it.
+    func forgetFacebookLogin() async {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let facebookSites: Set<String> = ["facebook.com", "messenger.com", "fbcdn.net", "facebook.net", "fbsbx.com"]
+        let records = await dataStore.dataRecords(ofTypes: types).filter { facebookSites.contains($0.displayName.lowercased()) }
+        if !records.isEmpty {
+            await dataStore.removeData(ofTypes: types, for: records)
+        }
+        log.info("Signed Savebox's web views out of Facebook (\(records.count) site\(records.count == 1 ? "" : "s")).")
+    }
+
     // MARK: Web views
 
-    func makeLoginWebView() -> WKWebView {
+    /// A web view for the login window. `onEvent` hears what the login pages do (see `LoginProbe`).
+    func makeLoginWebView(onEvent: @escaping (LoginEvent) -> Void) -> WKWebView {
         let configuration = configuration()
         // "Log in with Facebook" and Meta's Accounts Center open popups after a network request,
         // which WebKit blocks by default because the click is no longer "fresh".
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         let probe = LoginProbe(log: log)
+        probe.onEvent = onEvent
         configuration.userContentController.add(probe, contentWorld: .page, name: LoginProbe.name)
         configuration.userContentController.addUserScript(
             WKUserScript(source: LoginProbe.script(origin: environment.origin), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
@@ -136,7 +151,11 @@ final class WebSession: NSObject, ObservableObject {
     }
 
     private func makeHiddenWebView() -> WKWebView {
-        WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration())
+        let configuration = configuration()
+        // Requests go through this page, which is never on screen. Left to its defaults, WebKit
+        // slows or pauses pages that are not visible, which made requests time out mid-sync.
+        configuration.preferences.inactiveSchedulingPolicy = .none
+        return WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
     }
 
     private func tearDownWorker() {

@@ -194,11 +194,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         main.addItem(submenu(app))
 
         let file = NSMenu(title: "File")
-        file.addItem(item("Back Up Now", #selector(backUpNow(_:)), "b"))
-        let full = item("Back Up and Re-check Everything", #selector(backUpFull(_:)), "b")
+        file.addItem(item("Sync Now", #selector(backUpNow(_:)), "b"))
+        file.addItem(item("Refresh from Instagram", #selector(refresh(_:)), "r"))
+        let full = item("Sync and Re-check Everything", #selector(backUpFull(_:)), "b")
         full.keyEquivalentModifierMask = [.command, .shift]
         file.addItem(full)
-        file.addItem(item("Stop Backup", #selector(stopBackup(_:)), "."))
+        file.addItem(item("Retry Failed Downloads", #selector(retryFailed(_:)), ""))
+        file.addItem(item("Stop", #selector(stopBackup(_:)), "."))
+        file.addItem(.separator())
+        let choose = item("Choose Offline Folders…", #selector(chooseFolders(_:)), "o")
+        choose.keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(choose)
+        file.addItem(item("Sort Downloads into Folders", #selector(sortIntoFolders(_:)), ""))
         file.addItem(.separator())
         let reveal = item("Show Backup in Finder", #selector(revealBackup(_:)), "r")
         reveal.keyEquivalentModifierMask = [.command, .shift]
@@ -258,7 +265,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func backUpNow(_ sender: Any?) { model.startBackup() }
     @objc func backUpFull(_ sender: Any?) { model.startBackup(mode: .full) }
+    @objc func refresh(_ sender: Any?) { model.refresh() }
+    @objc func retryFailed(_ sender: Any?) { model.selection = AppModel.failedSelection; model.retryFailed() }
     @objc func stopBackup(_ sender: Any?) { model.stopBackup() }
+    @objc func chooseFolders(_ sender: Any?) { showMainWindow(nil); model.chooseFolders() }
+    @objc func sortIntoFolders(_ sender: Any?) { model.sortDownloadsIntoFolders() }
     @objc func revealBackup(_ sender: Any?) { model.revealLibrary() }
     @objc func openGallery(_ sender: Any?) { model.openGallery() }
     @objc func logIn(_ sender: Any?) { showMainWindow(nil); model.logIn() }
@@ -272,6 +283,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switch menuItem.action {
         case #selector(backUpNow(_:)), #selector(backUpFull(_:)):
             return model.isSignedIn && !model.isBackingUp
+        case #selector(refresh(_:)):
+            return model.isSignedIn && !model.isBackingUp && !model.refreshingCollections
+        case #selector(retryFailed(_:)):
+            return model.isSignedIn && !model.isRetrying && !model.failedPostIDs.isEmpty
+        case #selector(chooseFolders(_:)):
+            return model.isSignedIn && model.libraryRoot != nil
+        case #selector(sortIntoFolders(_:)):
+            return model.manifest != nil && !model.isBackingUp && model.sorting == nil
         case #selector(stopBackup(_:)):
             return model.isBackingUp && !model.isStopping
         case #selector(openGallery(_:)):

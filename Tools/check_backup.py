@@ -19,6 +19,15 @@ def main():
     manifest = json.load(open(os.path.join(data, "library.json")))
     folders = {c["id"]: c for c in manifest["collections"]}
     failures = []
+    # Format 2 keeps post records in index/posts-NNNN.json; library.json holds only collections.
+    if manifest.get("formatVersion") != 2 or "posts" in manifest:
+        failures.append(f"library.json should be format 2 without post records (format {manifest.get('formatVersion')})")
+    posts = dict(manifest.get("posts") or {})
+    index = os.path.join(data, "index")
+    for name in sorted(os.listdir(index)) if os.path.isdir(index) else []:
+        if name.startswith("posts-") and name.endswith(".json"):
+            posts.update(json.load(open(os.path.join(index, name))))
+    manifest["posts"] = posts
 
     for cid, want in expected["collections"].items():
         record = folders.get(cid)
@@ -45,6 +54,48 @@ def main():
         if listed != want["posts"]:
             failures.append(f"{want['name']}: {listed} posts listed, expected {want['posts']}")
 
+    # Unsorted: exactly the saved posts that are in no collection.
+    others = next((c for c in manifest["collections"] if c.get("kind") == "others"), None)
+    if others is None:
+        failures.append("there is no Unsorted folder")
+    else:
+        folder = os.path.join(library, others["folderName"])
+        present = sorted(f for f in os.listdir(folder) if not f.startswith(".")) if os.path.isdir(folder) else []
+        want = expected["others"]
+        print(f"  {'Unsorted':24} → {others['folderName']!r:24} {len(present):3} files (expected {len(want['files'])}), "
+              f"{len(others['postIDs'])} posts listed (expected {want['posts']})")
+        if present != want["files"]:
+            failures.append(f"Unsorted: files differ (missing {sorted(set(want['files']) - set(present))}, unexpected {sorted(set(present) - set(want['files']))})")
+        if len(others["postIDs"]) != want["posts"]:
+            failures.append(f"Unsorted: {len(others['postIDs'])} posts listed, expected {want['posts']}")
+
+    # Stories: one folder per highlight, one per archive month.
+    stories = expected.get("stories")
+    if stories:
+        by_kind = lambda kind: {c["name"]: c for c in manifest["collections"] if c.get("kind") == kind}
+        highlights = by_kind("highlight")
+        for title, want in stories["highlights"].items():
+            record = highlights.get(title)
+            if record is None:
+                failures.append(f"highlight {title!r} is not in library.json")
+                continue
+            folder = os.path.join(library, record["folderName"])
+            present = sorted(f for f in os.listdir(folder) if not f.startswith(".")) if os.path.isdir(folder) else []
+            print(f"  {'Highlight ' + title:24} → {record['folderName']!r:30} {len(present):3} files (expected {len(want)})")
+            if present != want:
+                failures.append(f"highlight {title}: files differ (missing {sorted(set(want) - set(present))}, unexpected {sorted(set(present) - set(want))})")
+        months = {c["id"].split(":", 1)[1]: c for c in manifest["collections"] if c.get("kind") == "storyMonth"}
+        for month, want in stories["archive"].items():
+            record = months.get(month)
+            if record is None:
+                failures.append(f"archive month {month} is not in library.json")
+                continue
+            folder = os.path.join(library, record["folderName"])
+            present = sorted(f for f in os.listdir(folder) if not f.startswith(".")) if os.path.isdir(folder) else []
+            print(f"  {'Archive ' + month:24} → {record['folderName']!r:30} {len(present):3} files (expected {len(want)})")
+            if present != want:
+                failures.append(f"archive {month}: files differ (missing {sorted(set(want) - set(present))}, unexpected {sorted(set(present) - set(want))})")
+
     for pk in expected["unavailable"]:
         post = manifest["posts"].get(pk)
         if not post or not post.get("unavailableReason"):
@@ -52,6 +103,9 @@ def main():
 
     raw = os.listdir(os.path.join(data, "posts"))
     total = expected["collections"]["ALL_MEDIA_AUTO_COLLECTION"]["posts"]
+    if expected.get("stories"):
+        # Each story's raw data is kept too.
+        total += sum(len(f) for f in expected["stories"]["highlights"].values()) + sum(len(f) for f in expected["stories"]["archive"].values())
     print(f"  metadata files: {len(raw)} (expected {total})")
     if len(raw) != total:
         failures.append(f"{len(raw)} metadata files, expected {total}")

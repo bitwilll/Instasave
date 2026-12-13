@@ -67,11 +67,30 @@ public enum CollectionKind: String, Codable, Sendable {
     case allPosts
     /// A collection the person created.
     case named
+    /// Savebox's own "Unsorted" folder for saved posts that are in no collection.
+    case others
+    /// The Highlights section, and one story highlight in it.
+    case highlights
+    case highlight
+    /// The Story Archive section, and one month of archived stories in it.
+    case storyArchive
+    case storyMonth
+
+    /// Folders Savebox manages itself, as opposed to the saved collections Instagram lists.
+    public var isSaveboxManaged: Bool { self != .allPosts && self != .named }
+    /// Folders that hold stories rather than saved posts.
+    public var isStories: Bool { self == .highlights || self == .highlight || self == .storyArchive || self == .storyMonth }
 }
 
 /// A saved collection as Instagram lists it.
 public struct RemoteCollection: Codable, Sendable, Hashable, Identifiable {
     public static let allPostsID = "ALL_MEDIA_AUTO_COLLECTION"
+    /// Savebox's "Unsorted" folder: saved posts that are in none of the person's collections.
+    public static let othersID = "SAVEBOX_OTHERS"
+    /// The Highlights section: every story highlight.
+    public static let highlightsID = "SAVEBOX_HIGHLIGHTS"
+    /// The Story Archive section: every archived story, by month.
+    public static let storyArchiveID = "SAVEBOX_STORY_ARCHIVE"
 
     public var id: String
     public var name: String
@@ -116,10 +135,31 @@ public struct MediaAsset: Codable, Sendable, Hashable, Identifiable {
         self.id = id
         self.index = index
         self.kind = kind
-        self.url = url
+        self.url = Self.secure(url)
         self.width = width
         self.height = height
         self.duration = duration
+    }
+}
+
+extension MediaAsset {
+    /// When the signed link stops working. Instagram's CDN links carry it as `oe`, a hexadecimal
+    /// Unix time.
+    public var expiresAt: Date? {
+        guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "oe" })?.value,
+              let seconds = UInt64(value, radix: 16) else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(seconds))
+    }
+
+    /// Instagram's CDNs all serve https; a plain http link would be refused by macOS anyway.
+    /// Addresses on this Mac (a local test server) are left as they are.
+    public static func secure(_ url: URL) -> URL {
+        guard url.scheme?.lowercased() == "http", let host = url.host?.lowercased(),
+              !["localhost", "127.0.0.1", "::1"].contains(host), !host.hasSuffix(".localhost"), !host.hasSuffix(".test"),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        parts.scheme = "https"
+        if parts.port == 80 { parts.port = nil }
+        return parts.url ?? url
     }
 }
 
@@ -137,6 +177,11 @@ public struct Post: Codable, Sendable, Hashable, Identifiable {
     public var assets: [MediaAsset]
     /// The named collections Instagram says the post is saved in (`saved_collection_ids`).
     public var savedCollectionIDs: [String]?
+    /// A small picture of the post (the cover of a video or carousel), for showing it without
+    /// downloading it.
+    public var previewURL: URL?
+    /// A story (from a highlight or the story archive) rather than a post.
+    public var isStory: Bool?
 
     public init(
         id: String,
@@ -178,6 +223,26 @@ public struct Post: Codable, Sendable, Hashable, Identifiable {
 }
 
 /// A post plus the untouched JSON Instagram returned for it, kept as the metadata backup.
+/// One day of the story archive.
+public struct StoryDay: Sendable, Equatable {
+    /// The reel id Instagram uses for the day ("archiveDay:<n>").
+    public var id: String
+    public var date: Date
+    public var mediaCount: Int?
+
+    public init(id: String, date: Date, mediaCount: Int? = nil) {
+        self.id = id
+        self.date = date
+        self.mediaCount = mediaCount
+    }
+
+    /// The archive month the day belongs to, as a collection id ("archive:2026-12").
+    public var monthID: String {
+        let parts = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
+        return String(format: "archive:%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+    }
+}
+
 public struct RemotePost: Sendable {
     public var post: Post
     public var rawJSON: Data
@@ -204,7 +269,7 @@ public struct PostPage: Sendable {
 
 /// The saved collections, and whether Instagram actually returned the list. When it did not,
 /// only "All Posts" is certain and named collections are found through the posts themselves.
-public struct CollectionList: Sendable {
+public struct CollectionList: Sendable, Equatable {
     public var collections: [RemoteCollection]
     public var isComplete: Bool
 
@@ -284,4 +349,12 @@ public enum SessionState: Sendable, Equatable {
     case checking
     case signedOut
     case signedIn(userID: String)
+}
+
+extension Post {
+    func withPreview(_ url: URL?) -> Post {
+        var copy = self
+        copy.previewURL = url
+        return copy
+    }
 }

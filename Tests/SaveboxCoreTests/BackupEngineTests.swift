@@ -60,10 +60,18 @@ final class BackupEngineTests: XCTestCase {
         XCTAssertEqual(service.pageCalls[RemoteCollection.allPostsID], 6, "stops at the first page made only of known posts")
         XCTAssertEqual(downloader.total, 11)
 
-        // Files deleted from disk come back on the next run.
-        try FileManager.default.removeItem(at: library(root).appendingPathComponent("All Posts/author2_code5.jpg"))
+        // A file deleted from one folder is put back from its copy in another (here Unsorted).
+        let deleted = library(root).appendingPathComponent("All Posts/author2_code5.jpg")
+        try FileManager.default.removeItem(at: deleted)
         var options = BackupOptions()
         options.mode = .full
+        let (restored, _) = try await run(service, downloader, root: root, options: options)
+        XCTAssertEqual(restored.filesDownloaded, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: deleted.path))
+
+        // Deleted everywhere: it is downloaded again.
+        try FileManager.default.removeItem(at: deleted)
+        try FileManager.default.removeItem(at: library(root).appendingPathComponent("Unsorted/author2_code5.jpg"))
         let (again, _) = try await run(service, downloader, root: root, options: options)
         XCTAssertEqual(again.filesDownloaded, 1)
     }
@@ -102,7 +110,7 @@ final class BackupEngineTests: XCTestCase {
         let root = temporaryFolder()
         let (_, manifest) = try await run(service, FakeDownloader(), root: root)
 
-        XCTAssertEqual(manifest.collections.map(\.folderName), ["All Posts", "Recipes", "Collection 2"])
+        XCTAssertEqual(manifest.collections.map(\.folderName), ["All Posts", "Unsorted", "Recipes", "Collection 2"])
         XCTAssertEqual(manifest.collection("11")?.postIDs, ["1001", "1002"], "listed through its own feed")
         XCTAssertEqual(manifest.collection("12")?.postIDs, ["1002"], "taken from the labels on All Posts")
         XCTAssertEqual(files(in: library(root).appendingPathComponent("Collection 2")), ["author2_code2.jpg"])

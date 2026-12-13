@@ -12,11 +12,21 @@ It mimics what matters to Savebox, as observed on the real site in December 2026
   * "Log in with Facebook" built the way Meta's popup flows work: the button fetches /oidc/state/
     first and only then opens the Facebook window (so the popup has no fresh click behind it),
     the "Facebook" page lives on another origin (localhost instead of 127.0.0.1) and answers
-    through window.opener, and the page asks confirm() before going in.
+    through window.opener, and the page asks confirm() before going in;
+  * Instagram's real redirect flow for a Facebook account with no Instagram account connected:
+    /oidc/state/ → Facebook → /accounts/signupviafb/?code= → /oidc/verifystate/ → fb_profile
+    finds nothing → the page moves itself to /fxcal/disclosure/ and lands back on the login page;
+  * story highlights (REST tray; items through Instagram Web's Stories query and the REST reels
+    endpoint) and a story archive over two months (day shells two to a page);
+  * the same flow for a Facebook account linked to several Instagram accounts: the page keeps a
+    state store (reachable through React's fiber data, as on instagram.com) and a require()able
+    PolarisLoginActionLoginWithFBAccessToken, then falls back to the plain login form.
 
 Nothing here talks to the real Instagram. Usage:
   python3 -I mock_instagram.py --port 8765 [--auto-login [password|facebook]] [--video sample.mp4] [--cache DIR]
-  GET /__auto?mode=password|facebook|off switches how the login page signs itself in.
+  GET /__auto?mode=password|facebook|facebook-unlinked|facebook-multi|off switches how the login page signs itself in.
+  GET /__break?post=N makes every file of dataset post N fail to download (even with fresh links);
+  GET /__break clears that. /__expected then names the broken post's pk under "broken".
 """
 
 import argparse
@@ -43,6 +53,7 @@ DTSG = "NAf+mock/DTSG=:42"
 LSD = "mockLSDtoken"
 USER_ID = "4242"
 USERNAME = "mock.saver"
+LINKED_ACCOUNTS = ["mock.saver", "mock.brand", "mock.shop"]
 SESSION = "mock-session-" + hashlib.sha1(b"savebox").hexdigest()[:16]
 
 AUTHORS = ["studio.lumen", "trail.notes", "slow.kitchen", "paper.and.ink", "north.light",
@@ -64,6 +75,7 @@ state = {
     "first_media_hits": set(),
     "oidc_states": set(),
     "logins": {"password": 0, "facebook": 0},
+    "last_facebook_choice": None,
     "lock": threading.Lock(),
 }
 
@@ -120,6 +132,52 @@ def build_dataset(seed=7):
 
 POSTS, COLLECTIONS, EXPIRED_PK, DELETED_PK = build_dataset()
 BY_PK = {p["pk"]: p for p in POSTS}
+
+STORIES_DOC_ID = "29341065465524437"
+
+
+def _ts(y, m, d, h):
+    import calendar
+    return calendar.timegm((y, m, d, h, 0, 0))
+
+
+def _story(pk, ts, video=False):
+    return {"pk": pk, "ts": ts, "video": video, "portrait": True, "hue": (int(pk) * 37) % 360}
+
+
+HIGHLIGHTS = [
+    {"id": "highlight:17900000000000001", "title": "Summer / 2026",
+     "items": [_story(f"3800000000{n}", _ts(2026, 7, 10 + n, 12), video=(n == 2)) for n in range(1, 5)]},
+    {"id": "highlight:17900000000000002", "title": "Food",
+     "items": [_story(f"3810000000{n}", _ts(2026, 8, 3 + n, 18)) for n in range(1, 3)]},
+]
+ARCHIVE_DAYS = []
+for _i, (_y, _m, _d) in enumerate([(2026, 12, 10), (2026, 12, 5), (2026, 11, 20), (2026, 11, 15)]):
+    _start = _ts(_y, _m, _d, 12)
+    ARCHIVE_DAYS.append({"id": f"archiveDay:{_start}", "ts": _start,
+                         "items": [_story(f"382{_i}000000{n}", _start + n * 3600, video=(n == 1 and _i == 0)) for n in range(1, 3)]})
+STORY_BY_PK = {s["pk"]: s for h in HIGHLIGHTS for s in h["items"]}
+STORY_BY_PK.update({s["pk"]: s for d in ARCHIVE_DAYS for s in d["items"]})
+
+
+def story_json(base, story):
+    item = {"pk": story["pk"], "id": f"{story['pk']}_{USER_ID}", "taken_at": story["ts"], "media_type": 2 if story["video"] else 1,
+            "image_versions2": {"candidates": [{"url": media_url(base, story["pk"], 1, "image", "live"), "width": 1080, "height": 1920},
+                                               {"url": media_url(base, story["pk"], 1, "image", "live"), "width": 320, "height": 568}]},
+            "user": {"pk": USER_ID, "username": USERNAME}}
+    if story["video"]:
+        item["video_versions"] = [{"url": media_url(base, story["pk"], 1, "video", "live"), "width": 720, "height": 1280}]
+    return item
+
+
+def reels_for(base, reel_ids):
+    reels = {}
+    for reel_id in reel_ids:
+        stories = next((h["items"] for h in HIGHLIGHTS if h["id"] == reel_id), None)
+        if stories is None:
+            stories = next((d["items"] for d in ARCHIVE_DAYS if d["id"] == reel_id), [])
+        reels[reel_id] = {"id": reel_id, "user": {"username": USERNAME}, "items": [story_json(base, s) for s in stories]}
+    return reels
 
 
 # ---------------------------------------------------------------- media
@@ -296,12 +354,18 @@ p{color:#8e8e8e;font-size:12px;text-align:center}</style></head>
 <button type="button" id="fb_login">Log in with Facebook</button><p id="msg"></p></form>
 <script>__FACEBOOK__</script><script>__AUTO__</script></body></html>"""
 
-FACEBOOK_SCRIPT = """document.getElementById('fb_login').addEventListener('click', async function () {
+FACEBOOK_SCRIPT = """var FB_FLOW = '__FLOW__';
+document.getElementById('fb_login').addEventListener('click', async function () {
+  sessionStorage.setItem('fbTried', '1');
   var r = await fetch('/oidc/state/', {method: 'POST'});
   var state = (await r.json()).state;
-  var fbHost = location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
-  var url = location.protocol + '//' + fbHost + ':' + location.port + '/fb/dialog?state=' + encodeURIComponent(state)
-    + '&return_origin=' + encodeURIComponent(location.origin);
+  var fbOrigin = location.protocol + '//' + (location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1') + ':' + location.port;
+  if (FB_FLOW === 'redirect') {
+    location.href = fbOrigin + '/fb/oidc?state=' + encodeURIComponent(state)
+      + '&redirect_uri=' + encodeURIComponent(location.origin + '/accounts/signupviafb/');
+    return;
+  }
+  var url = fbOrigin + '/fb/dialog?state=' + encodeURIComponent(state) + '&return_origin=' + encodeURIComponent(location.origin);
   if (!window.open(url, 'fb_login', 'width=480,height=600'))
     document.getElementById('msg').textContent = 'The Facebook window was blocked.';
 });
@@ -326,7 +390,50 @@ document.getElementById('go').onclick = function () {
   window.close();
 };</script><script>__AUTO__</script></body></html>"""
 
-AUTO_FACEBOOK_SCRIPT = "setTimeout(function(){document.getElementById('fb_login').click();}, 2500);"
+AUTO_FACEBOOK_SCRIPT = "if (!sessionStorage.getItem('fbTried')) setTimeout(function(){document.getElementById('fb_login').click();}, 2500);"
+
+SIGNUP_VIA_FB_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Instagram (test)</title></head><body><div id="root"></div>
+<script>
+// What Savebox relies on in Instagram's page after a Facebook approval with several linked accounts.
+function setUpInstagramPage(profile, accessToken) {
+  var state = {auth: {authType: 'login', isFBLoggedIn: false},
+               fb: {initialized: true, igProfile: profile.igAccount, igProfiles: profile.igAccounts, deletionNonce: null},
+               signup: {fbOAuth: {accessToken: accessToken}}};
+  var store = {getState: function () { return state; },
+               dispatch: function (action) { return typeof action === 'function' ? action(store.dispatch, store.getState) : action; }};
+  window.require = function (name) {
+    if (name !== 'PolarisLoginActionLoginWithFBAccessToken') throw new Error('Requiring unknown module "' + name + '"');
+    return {loginWithFBAccessToken: function (options, username, nonce) {
+      return function (dispatch, getState) {
+        fetch('/api/v1/web/accounts/login/ajax/facebook/', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: 'igUsername=' + encodeURIComponent(username) + '&accessToken=' + encodeURIComponent(getState().signup.fbOAuth.accessToken) + '&useOIDCFlow=true'})
+          .then(function (r) { return r.json(); })
+          .then(function (j) { if (j.authenticated) location.href = '/'; });
+      };
+    }};
+  };
+  document.getElementById('root')['__reactFiber$mock'] = {memoizedProps: {}, return: {memoizedProps: {value: {store: store}}, return: null}};
+}
+(async function () {
+  var q = new URLSearchParams(location.search);
+  var form = {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}};
+  form.body = 'code=' + encodeURIComponent(q.get('code')) + '&state=' + encodeURIComponent(q.get('state'));
+  var verified = await (await fetch('/oidc/verifystate/', form)).json();
+  if (!verified.is_csrf_verified) { location.href = '/'; return; }
+  form.body = 'accessToken=' + encodeURIComponent(verified.access_token) + '&profilePicSize=88&useOIDCFlow=true';
+  var profile = await (await fetch('/api/v1/web/accounts/fb_profile/', form)).json();
+  if (profile.igAccounts && profile.igAccounts.length > 1) {
+    // Instagram's picker needs Facebook's own cookies, so in an app it falls back to the login form.
+    setUpInstagramPage(profile, verified.access_token);
+    history.pushState({}, '', '/accounts/signup/');
+    history.pushState({}, '', '/');
+    document.getElementById('root').textContent = 'Log into Instagram (the account picker did not appear)';
+    return;
+  }
+  if (profile.igAccount) return;
+  history.pushState({}, '', '/fxcal/disclosure/?next=%2F');
+  setTimeout(function () { location.href = '/'; }, 600);
+})();</script></body></html>"""
 AUTO_FACEBOOK_DIALOG_SCRIPT = "setTimeout(function(){document.getElementById('go').click();}, 1000);"
 
 AUTO_SCRIPT = """setTimeout(function(){var f=document.getElementById('login_form');
@@ -403,27 +510,50 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         query = parse_qs(url.query, keep_blank_values=True)
-        note("GET " + (path if not path.startswith(("/cdn/", "/api/v1/feed/collection/", "/api/v1/media/")) else path.split("/")[1] + "/" + path.split("/")[2] + "/…"))
+        if path.startswith("/cdn/") and self.headers.get("Range"):
+            # A player streaming a video for viewing asks for byte ranges; a download never does.
+            note("GET stream/…")
+        else:
+            note("GET " + (path if not path.startswith(("/cdn/", "/api/v1/feed/collection/", "/api/v1/media/")) else path.split("/")[1] + "/" + path.split("/")[2] + "/…"))
 
         if path == "/robots.txt":
             return self.send(200, "User-agent: *\nDisallow: /\n", "text/plain")
         if path in ("/accounts/login/", "/accounts/login"):
             auto = {"password": AUTO_SCRIPT, "facebook": AUTO_FACEBOOK_SCRIPT}.get(self.server.auto_login, "")
-            page = LOGIN_PAGE.replace("__FACEBOOK__", FACEBOOK_SCRIPT).replace("__AUTO__", auto)
+            mode = self.server.auto_login
+            auto = {"password": AUTO_SCRIPT, "facebook": AUTO_FACEBOOK_SCRIPT, "facebook-unlinked": AUTO_FACEBOOK_SCRIPT,
+                    "facebook-multi": AUTO_FACEBOOK_SCRIPT}.get(mode, "")
+            flow = "redirect" if mode in ("facebook-unlinked", "facebook-multi") else "popup"
+            page = LOGIN_PAGE.replace("__FACEBOOK__", FACEBOOK_SCRIPT.replace("__FLOW__", flow)).replace("__AUTO__", auto)
             return self.send(200, page, headers=[("Set-Cookie", "csrftoken=mockcsrf123; Path=/; Max-Age=31536000")])
         if path == "/":
             if not self.signed_in():
                 return self.redirect("/accounts/login/")
             return self.send(200, self.home_page())
+        if path == "/fb/oidc":
+            redirect_uri = (query.get("redirect_uri") or [""])[0]
+            if not redirect_uri.startswith(("http://127.0.0.1:", "http://localhost:")):
+                return self.send(400, "bad redirect_uri")
+            code = "mock-fb-code-multi" if self.server.auto_login == "facebook-multi" else "mock-fb-code-unlinked"
+            return self.redirect(redirect_uri + "?code=" + code + "&state=" + quote((query.get("state") or [""])[0], safe=""))
+        if path in ("/accounts/signupviafb/", "/accounts/signupviafb"):
+            return self.send(200, SIGNUP_VIA_FB_PAGE)
+        if path.startswith("/fxcal/disclosure"):
+            return self.redirect("/")
         if path == "/fb/dialog":
             auto = AUTO_FACEBOOK_DIALOG_SCRIPT if self.server.auto_login == "facebook" else ""
             return self.send(200, FACEBOOK_DIALOG.replace("__AUTO__", auto))
         if path == "/__auto":
             self.server.auto_login = (query.get("mode") or ["off"])[0]
             return self.json(200, {"auto_login": self.server.auto_login})
+        if path == "/__break":
+            wanted = query.get("post")
+            self.server.broken = {POSTS[int(n)]["pk"] for n in wanted} if wanted else set()
+            return self.json(200, {"broken": sorted(self.server.broken)})
         if path == "/__stats":
             with state["lock"]:
-                return self.json(200, {"requests": state["requests"], "problems": state["problems"], "logins": state["logins"]})
+                return self.json(200, {"requests": state["requests"], "problems": state["problems"], "logins": state["logins"],
+                                       "last_facebook_choice": state["last_facebook_choice"]})
         if path == "/__expected":
             return self.json(200, self.expected())
         if path.startswith("/cdn/"):
@@ -460,6 +590,21 @@ class Handler(BaseHTTPRequestHandler):
                 if pk == DELETED_PK or pk not in BY_PK:
                     return self.json(400, {"message": "Media not found or unavailable", "status": "fail"})
                 return self.json(200, {"items": [media_json(self.base, BY_PK[pk], fresh=True)], "num_results": 1, "status": "ok"})
+            if path.startswith("/api/v1/highlights/") and path.endswith("/highlights_tray/"):
+                tray = [{"id": h["id"], "title": h["title"], "media_count": len(h["items"]),
+                         "cover_media": {"cropped_image_version": {"url": self.base + "/cdn/cover.jpg"}}} for h in HIGHLIGHTS]
+                return self.json(200, {"tray": tray, "status": "ok"}, headers=claim)
+            if path == "/api/v1/feed/reels_media/":
+                return self.json(200, {"reels": reels_for(self.base, query.get("reel_ids", [])), "status": "ok"}, headers=claim)
+            if path == "/api/v1/archive/reel/day_shells/":
+                start = 2 if (query.get("max_id") or [""])[0] == "page2" else 0
+                days = ARCHIVE_DAYS[start:start + 2]
+                more = start + 2 < len(ARCHIVE_DAYS)
+                body = {"items": [{"id": d["id"], "timestamp": d["ts"], "media_count": len(d["items"])} for d in days],
+                        "more_available": more, "status": "ok"}
+                if more:
+                    body["next_max_id"] = "page2"
+                return self.json(200, body, headers=claim)
             if path == "/api/v1/collections/list/":
                 return self.send(404, "<!DOCTYPE html><html><body>PolarisErrorRoot</body></html>")
             if path.startswith("/api/v1/users/"):
@@ -490,7 +635,28 @@ class Handler(BaseHTTPRequestHandler):
                     state["logins"]["facebook"] += 1
                     return self.json(200, {"is_csrf_verified": True, "authenticated": True, "id_token": "mock", "access_token": "mock"},
                                      headers=self.session_cookies())
+                if verified and field("code") in ("mock-fb-code-unlinked", "mock-fb-code-multi"):
+                    # Like Instagram: the code is good, but this answer does not sign in by itself.
+                    token = "mock-access-token-multi" if field("code") == "mock-fb-code-multi" else "mock-access-token"
+                    return self.json(200, {"is_csrf_verified": True, "id_token": "mock-id-token", "access_token": token})
             return self.json(200, {"is_csrf_verified": verified, "authenticated": False, "id_token": None, "access_token": None})
+        if url.path == "/api/v1/web/accounts/fb_profile/" and (form.get("accessToken") or [""])[0] == "mock-access-token-multi":
+            accounts = [{"username": name, "profile_pic_url": None} for name in LINKED_ACCOUNTS]
+            return self.json(200, {"igAccount": accounts[0], "igAccounts": accounts, "igSSODisabled": False,
+                                   "meResponse": {"id": "100000000000042", "name": "Mock Person"}, "status": "ok"})
+        if url.path == "/api/v1/web/accounts/login/ajax/facebook/":
+            field = lambda name: (form.get(name) or [""])[0]
+            if field("accessToken") != "mock-access-token-multi" or field("igUsername") not in LINKED_ACCOUNTS:
+                return self.json(400, {"authenticated": False, "message": "This account can't log in with Facebook.", "status": "fail"})
+            with state["lock"]:
+                state["logins"]["facebook_chosen"] = state["logins"].get("facebook_chosen", 0) + 1
+                state["last_facebook_choice"] = field("igUsername")
+            return self.json(200, {"authenticated": True, "userId": USER_ID, "status": "ok"}, headers=self.session_cookies())
+        if url.path == "/api/v1/web/accounts/fb_profile/":
+            with state["lock"]:
+                state["logins"]["facebook_unlinked_lookups"] = state["logins"].get("facebook_unlinked_lookups", 0) + 1
+            return self.json(200, {"igAccount": None, "igAccounts": [], "igSSODisabled": False,
+                                   "meResponse": {"name": "Mock Person", "email": "mock@example.invalid"}, "status": "ok"})
         if not self.signed_in():
             return self.json(200, {"error": 1357001, "errorSummary": "Please log in to continue."}, prefix="for (;;);")
         if url.path == "/api/v1/web/accounts/logout/ajax/":
@@ -502,6 +668,15 @@ class Handler(BaseHTTPRequestHandler):
             if field("fb_dtsg") != DTSG:
                 problem(f"graphql fb_dtsg mismatch: {field('fb_dtsg')!r}")
                 return self.json(200, {"error": 1357004, "errorSummary": "Sorry, something went wrong"}, prefix="for (;;);")
+            if field("doc_id") == STORIES_DOC_ID:
+                if field("fb_api_req_friendly_name") != "PolarisStoriesV3ReelPageStandaloneQuery":
+                    problem("stories query friendly name mismatch")
+                reel_ids = json.loads(field("variables") or "{}").get("reel_ids_arr") or []
+                if any(not r.startswith("highlight:") for r in reel_ids):
+                    # Like Instagram Web's query: it answers highlights; archive days go through REST.
+                    return self.json(200, {"data": {"xdt_api__v1__feed__reels_media": {"reels_media": []}}}, prefix="for (;;);")
+                reels = list(reels_for(self.base, reel_ids).values())
+                return self.json(200, {"data": {"xdt_api__v1__feed__reels_media": {"reels_media": reels}}}, prefix="for (;;);")
             if field("doc_id") != DOC_ID or field("fb_api_req_friendly_name") != "PolarisProfileSavedTabContentQuery":
                 problem("graphql doc_id or friendly name mismatch")
                 return self.json(200, {"errors": [{"message": "Unknown query"}]}, prefix="for (;;);")
@@ -560,17 +735,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, data, ctype)
         stem, ext = name.rsplit(".", 1)
         pk, index = stem.rsplit("_", 1)
-        if stamp in ("stale", "gone"):
+        if stamp in ("stale", "gone") or pk in self.server.broken:
             return self.send(403, "URL signature expired", "text/plain")
-        post = BY_PK.get(pk)
+        post = BY_PK.get(pk) or STORY_BY_PK.get(pk)
         if not post:
             return self.send(404, "Not found", "text/plain")
         if ext == "mp4":
             data, ctype = self.server.media.video_bytes()
         else:
             data, ctype = self.server.media.image(f"{pk}_{index}", post["portrait"], post["hue"], int(index) * 40)
+        wanted = self.headers.get("Range")
+        if wanted and wanted.startswith("bytes="):
+            # Byte ranges, as a media server answers a streaming player.
+            first, _, last = wanted[len("bytes="):].partition("-")
+            start = int(first) if first else max(0, len(data) - int(last or 0))
+            end = min(int(last), len(data) - 1) if first and last else len(data) - 1
+            if start >= len(data):
+                return self.send(416, b"", ctype, headers=[("Content-Range", f"bytes */{len(data)}")])
+            return self.send(206, data[start:end + 1], ctype, headers=[
+                ("Content-Range", f"bytes {start}-{end}/{len(data)}"), ("Accept-Ranges", "bytes")])
         time.sleep(self.server.delay)
-        return self.send(200, data, ctype)
+        return self.send(200, data, ctype, headers=[("Accept-Ranges", "bytes")])
 
     def expected(self):
         def files(post):
@@ -582,7 +767,7 @@ class Handler(BaseHTTPRequestHandler):
                 names.append(f"{post['author']}_{post['code']}{suffix}.{ext}")
             return names
 
-        result = {"username": USERNAME, "collections": {}, "unavailable": [DELETED_PK]}
+        result = {"username": USERNAME, "collections": {}, "unavailable": [DELETED_PK], "broken": sorted(self.server.broken)}
         result["collections"]["ALL_MEDIA_AUTO_COLLECTION"] = {
             "name": "All Posts", "posts": len(POSTS),
             "files": sorted(f for p in POSTS if p["pk"] != DELETED_PK for f in files(p))}
@@ -591,13 +776,30 @@ class Handler(BaseHTTPRequestHandler):
             result["collections"][c["id"]] = {
                 "name": c["name"], "posts": len(members),
                 "files": sorted(f for p in members if p["pk"] != DELETED_PK for f in files(p))}
+        # Savebox's Others folder: saved posts in no collection.
+        in_collections = {i for c in COLLECTIONS for i in c["members"]}
+        loose = [p for i, p in enumerate(POSTS) if i not in in_collections]
+        result["others"] = {"posts": len(loose), "files": sorted(f for p in loose if p["pk"] != DELETED_PK for f in files(p))}
+
+        import datetime
+        def story_file(story):
+            stamp = datetime.datetime.fromtimestamp(story["ts"]).strftime("%Y-%m-%d_%H-%M-%S")
+            return f"{USERNAME}_{stamp}_{story['pk']}.{'mp4' if story['video'] else self.server.media.ext}"
+        months = {}
+        for day in ARCHIVE_DAYS:
+            month = datetime.datetime.fromtimestamp(day["ts"]).strftime("%Y-%m")
+            months.setdefault(month, []).extend(story_file(s) for s in day["items"])
+        result["stories"] = {
+            "highlights": {h["title"]: sorted(story_file(s) for s in h["items"]) for h in HIGHLIGHTS},
+            "archive": {m: sorted(f) for m, f in months.items()},
+        }
         return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--auto-login", nargs="?", const="password", default="off", choices=["off", "password", "facebook"],
+    parser.add_argument("--auto-login", nargs="?", const="password", default="off", choices=["off", "password", "facebook", "facebook-unlinked", "facebook-multi"],
                         help="the login page signs itself in after 2.5 s, with the password form or through Facebook")
     parser.add_argument("--video", help="an .mp4 file served for every video")
     parser.add_argument("--cache", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".mock-cache"))
@@ -609,6 +811,7 @@ def main():
     server.auto_login = args.auto_login
     server.media = Media(args.cache, args.video)
     server.delay = args.delay
+    server.broken = set()
     server.verbose = args.verbose
     print(f"mock instagram listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
     try:

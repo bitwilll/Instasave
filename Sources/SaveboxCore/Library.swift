@@ -7,7 +7,8 @@ import Foundation
 //       <Collection name>/         one folder per saved collection
 //       Open Gallery.html          offline viewer, works in any browser
 //       Savebox Data/
-//           library.json           this manifest
+//           library.json           the index: account and collections
+//           index/posts-NNNN.json  the index's post records, split so a save only rewrites what changed
 //           posts/<id>.json        the untouched JSON Instagram returned for each post
 //           gallery-data.js        data for the offline viewer
 //
@@ -33,12 +34,35 @@ public struct FileRecord: Codable, Sendable, Hashable {
     }
 }
 
+/// Why a post's files could not be downloaded, kept until a later try succeeds.
+public struct DownloadFailure: Codable, Sendable, Hashable {
+    /// In plain words, for the person.
+    public var reason: String
+    public var at: Date
+    /// How many updates have tried and failed.
+    public var attempts: Int
+
+    public init(reason: String, at: Date, attempts: Int = 1) {
+        self.reason = reason
+        self.at = at
+        self.attempts = attempts
+    }
+}
+
 public struct PostRecord: Codable, Sendable, Hashable, Identifiable {
     public var post: Post
     public var files: [FileRecord]
     public var firstSeenAt: Date
     /// Set when Instagram reports the post gone before it could be downloaded.
     public var unavailableReason: String?
+    /// Set when a download was tried and did not work; cleared once the post is on disk.
+    public var downloadFailure: DownloadFailure?
+
+    /// The post was tried and is not (fully) on this Mac: a failed download, or gone on Instagram.
+    public var failedToDownload: Bool { downloadFailure != nil || unavailableReason != nil }
+
+    /// Why, in plain words.
+    public var failureText: String? { unavailableReason ?? downloadFailure?.reason }
 
     public init(post: Post, files: [FileRecord] = [], firstSeenAt: Date, unavailableReason: String? = nil) {
         self.post = post
@@ -78,6 +102,14 @@ public struct CollectionRecord: Codable, Sendable, Hashable, Identifiable {
     public var lastSyncedAt: Date?
     /// True when the collection itself no longer exists on Instagram.
     public var deletedRemotely: Bool
+    /// Where an unfinished first listing stopped (Instagram's page cursor), so the next backup
+    /// carries on from there instead of starting over.
+    public var resumeCursor: String?
+    public var resumeSavedAt: Date?
+    /// The person chose to keep this folder on the Mac: updates download its new posts.
+    public var keepOffline: Bool?
+    /// For a month of the story archive: each archive day read so far, and how many stories it had.
+    public var storyDays: [String: Int]?
 
     public init(id: String, name: String, kind: CollectionKind, folderName: String) {
         self.id = id
@@ -95,7 +127,21 @@ public struct CollectionRecord: Codable, Sendable, Hashable, Identifiable {
     public var allPostIDs: [String] { postIDs + removedPostIDs }
 }
 
+/// `library.json` as stored. Format 1 kept every post record in it; format 2 keeps them in
+/// `index/posts-NNNN.json` and this file holds only the account and the collections.
+struct ManifestFile: Codable {
+    var formatVersion: Int
+    var account: Account
+    var createdAt: Date
+    var updatedAt: Date
+    var lastBackupAt: Date?
+    var collections: [CollectionRecord]
+    var posts: [String: PostRecord]?
+}
+
 public struct LibraryManifest: Codable, Sendable {
+    public static let currentFormat = 2
+
     public var formatVersion: Int
     public var account: Account
     public var createdAt: Date
@@ -105,7 +151,7 @@ public struct LibraryManifest: Codable, Sendable {
     public var posts: [String: PostRecord]
 
     public init(account: Account, now: Date = Date()) {
-        self.formatVersion = 1
+        self.formatVersion = Self.currentFormat
         self.account = account
         self.createdAt = now
         self.updatedAt = now
@@ -138,6 +184,8 @@ public struct IngestResult: Sendable {
     public var isComplete: Bool
     /// Instagram reported the post gone in an earlier run.
     public var isUnavailable: Bool = false
+    /// Listing All Posts filed the post into a further collection through its collection labels.
+    public var joinedCollections: Bool = false
 }
 
 public enum LibraryError: Error, LocalizedError {
@@ -163,6 +211,16 @@ public enum LibraryNaming {
     public static let galleryFile = "Open Gallery.html"
     public static let manifestFile = "library.json"
     public static let incomingFolder = ".incoming"
+    public static let indexFolder = "index"
+    /// The folder for saved posts that are in no collection.
+    public static let unsortedName = "Unsorted"
+
+    static let storyStamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return formatter
+    }()
     public static let knownExtensions = ["jpg", "jpeg", "png", "webp", "heic", "gif", "mp4", "mov", "m4v", "webm"]
 
     /// Makes a string safe to use as a single file or folder name on macOS volumes.
@@ -196,6 +254,11 @@ public enum LibraryNaming {
     /// File name without extension: `username_shortcode` or `username_shortcode_3` for carousels.
     public static func baseName(post: Post, asset: MediaAsset) -> String {
         let user = sanitized(post.username, fallback: "unknown", maxLength: 40)
+        if post.isStory == true {
+            // Stories have no post code: name them by when they were posted.
+            let stamp = post.takenAt.map { storyStamp.string(from: $0) } ?? "story"
+            return "\(user)_\(stamp)_\(sanitized(post.id, fallback: "story", maxLength: 40))"
+        }
         let code = sanitized(post.shortcode ?? post.id, fallback: post.id, maxLength: 60)
         var name = "\(user)_\(code)"
         if post.assets.count > 1 { name += "_\(asset.index)" }

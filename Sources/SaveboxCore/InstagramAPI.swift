@@ -140,7 +140,7 @@ extension InstagramError: LocalizedError {
 
 // MARK: - Service
 
-public protocol InstagramService: Sendable {
+public protocol InstagramService: StoryService {
     func account(userID: String) async throws -> Account
     /// Every saved collection, "All Posts" first.
     func collections() async throws -> CollectionList
@@ -149,6 +149,12 @@ public protocol InstagramService: Sendable {
     func posts(in collection: RemoteCollection, cursor: String?) async throws -> PostPage
     /// Re-reads one post, which yields fresh download URLs.
     func post(id: String) async throws -> RemotePost
+    /// Instagram asked to slow down: keep a gentler pace from now on.
+    func slowDown() async
+}
+
+extension InstagramService {
+    public func slowDown() async {}
 }
 
 /// How long to wait between API requests. Listing is deliberately unhurried: downloads are the
@@ -162,8 +168,9 @@ public struct Pacing: Sendable, Equatable, Codable {
         self.maxInterval = max(minInterval, maxInterval)
     }
 
-    public static let normal = Pacing(minInterval: 3.0, maxInterval: 6.0)
-    public static let gentle = Pacing(minInterval: 6.0, maxInterval: 12.0)
+    /// About the pace of someone scrolling through their saved posts.
+    public static let normal = Pacing(minInterval: 1.5, maxInterval: 3.0)
+    public static let gentle = Pacing(minInterval: 4.0, maxInterval: 8.0)
     public static let none = Pacing(minInterval: 0, maxInterval: 0)
 }
 
@@ -385,7 +392,7 @@ public actor InstagramAPI: InstagramService {
 
     // MARK: GraphQL
 
-    private func graphQL(name: String, docID: String, variables: [String: Any]) async throws -> JSON {
+    func graphQL(name: String, docID: String, variables: [String: Any]) async throws -> JSON {
         var context = try await transport.pageContext(refresh: false)
         var attempt = 0
         while true {
@@ -447,7 +454,13 @@ public actor InstagramAPI: InstagramService {
 
     // MARK: Request plumbing
 
-    private func perform(_ request: TransportRequest) async throws -> JSON {
+    public func slowDown() {
+        guard pacing.maxInterval > 0, pacing.minInterval < Pacing.gentle.minInterval else { return }
+        pacing = .gentle
+        log.info("Instagram asked to slow down; keeping a gentler pace from now on.")
+    }
+
+    func perform(_ request: TransportRequest) async throws -> JSON {
         await acquireGate()
         defer { releaseGate() }
         try Task.checkCancellation()
@@ -459,6 +472,7 @@ public actor InstagramAPI: InstagramService {
         }
 
         let label = "\(request.method.rawValue) \(request.path)"
+        let started = Date()
         let response: TransportResponse
         do {
             response = try await transport.send(request)
@@ -480,7 +494,7 @@ public actor InstagramAPI: InstagramService {
 
         do {
             let json = try Self.interpret(response)
-            log.debug("\(label) → \(response.status)")
+            log.debug("\(label) → \(response.status) in \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             return json
         } catch {
             let snippet = String(decoding: response.body.prefix(240), as: UTF8.self)
@@ -679,7 +693,17 @@ public enum MediaParser {
             savedCollectionIDs: media["saved_collection_ids"].raw is [Any]
                 ? media["saved_collection_ids"].array.compactMap { $0.string }
                 : nil
-        )
+        ).withPreview(preview(of: children.first ?? media) ?? preview(of: media))
+    }
+
+    /// A small picture for showing the post without downloading it: the smallest candidate at
+    /// least 320 pixels wide, else the largest.
+    static func preview(of item: JSON) -> URL? {
+        let candidates = item["image_versions2"]["candidates"].array.compactMap(candidate)
+        guard !candidates.isEmpty else { return item["display_url"].url.map(MediaAsset.secure) }
+        let wide = candidates.filter { ($0.width ?? 0) >= 320 }
+        let pick = wide.min { ($0.width ?? 0) < ($1.width ?? 0) } ?? candidates.max { $0.area < $1.area }
+        return pick.map { MediaAsset.secure($0.url) }
     }
 
     static func identifier(of item: JSON) -> String? {

@@ -25,8 +25,13 @@ if [ ! -f build/AppIcon.icns ] || [ Scripts/make-icon.swift -nt build/AppIcon.ic
   iconutil -c icns "$ICONSET" -o build/AppIcon.icns
 fi
 
-echo "→ Assembling $APP…"
-rm -rf "$APP"
+# The bundle is put together beside the real one and swapped in at the end. A copy of Savebox
+# that is running from dist/ is moved aside, never deleted under it: it keeps running, and the
+# next launch opens the new build.
+FINAL="$APP"
+APP="dist/.staging/Savebox.app"
+echo "→ Assembling $FINAL…"
+rm -rf dist/.staging
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Savebox"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -57,4 +62,20 @@ PLIST
 echo "→ Signing (ad hoc)…"
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
-echo "✓ $(pwd)/$APP"
+
+if [ -d "$FINAL" ]; then
+  if pgrep -f "/Savebox.app/Contents/MacOS/Savebox" > /dev/null; then
+    # Savebox is open. Its bundle may be this one or one moved aside by an earlier build, so
+    # nothing is deleted: this one is moved to its own folder beside the others.
+    KEEP="dist/.previous/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$KEEP"
+    mv "$FINAL" "$KEEP/Savebox.app"
+    RUNNING=1
+  else
+    rm -rf "$FINAL" dist/.previous
+  fi
+fi
+mv "$APP" "$FINAL"
+rmdir dist/.staging 2>/dev/null || true
+echo "✓ $(pwd)/$FINAL"
+if [ -n "${RUNNING:-}" ]; then echo "  Savebox is open: quit it and open it again to use this build."; fi
