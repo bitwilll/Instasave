@@ -92,7 +92,7 @@ final class AppModel: ObservableObject {
 
     init(automation: Automation) {
         self.automation = automation
-        let log = Log(fileURL: automation.isTesting ? nil : Log.defaultFileURL())
+        let log = Log(fileURL: automation.isTesting ? automation.logFile : Log.defaultFileURL())
         self.log = log
         self.environment = automation.environment
         self.preferences = Preferences(folderOverride: automation.backupFolder)

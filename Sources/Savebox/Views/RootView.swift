@@ -146,24 +146,37 @@ struct LoginView: View {
         }
         .frame(width: 520, height: 720)
         .onAppear { browser.attach(to: session) }
+        .onDisappear { browser.closePopups() }
     }
 }
 
+/// The web view in the login sheet, plus any popup windows its pages open.
+///
+/// Facebook login and Meta's Accounts Center work through popups that report back to the page
+/// that opened them (`window.opener`), so popups get real windows of their own instead of
+/// replacing the login page. Page dialogs (`alert`, `confirm`, `prompt`) are shown as alerts;
+/// without that, WebKit answers every `confirm()` with "Cancel".
 @MainActor
-final class LoginBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class LoginBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     @Published private(set) var webView: WKWebView?
     @Published private(set) var host = ""
     @Published private(set) var isSecure = true
     @Published private(set) var isLoading = false
     @Published private(set) var canGoBack = false
     private var reportedLoad = false
+    private var log: Log?
+    private var popups: [ObjectIdentifier: (view: WKWebView, window: NSWindow)] = [:]
+
+    private var automation: Automation? { (NSApp.delegate as? AppDelegate)?.automation }
 
     func attach(to session: WebSession) {
         guard webView == nil else { return }
+        log = session.log
         let view = session.makeLoginWebView()
         view.navigationDelegate = self
         view.uiDelegate = self
         webView = view
+        log?.info("Login window opened.")
         view.load(URLRequest(url: session.loginURL))
         update(view)
     }
@@ -171,44 +184,177 @@ final class LoginBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func reload() { webView?.reload() }
     func goBack() { webView?.goBack() }
 
+    /// Closes popups that are still open, for example when the login sheet is dismissed.
+    func closePopups() {
+        for popup in popups.values {
+            popup.view.stopLoading()
+            popup.window.delegate = nil
+            popup.window.close()
+        }
+        popups.removeAll()
+    }
+
     private func update(_ view: WKWebView) {
+        guard view === webView else { return }
         host = view.url?.host ?? ""
         isSecure = view.url?.scheme == "https" || view.url?.host == "127.0.0.1" || view.url?.host == "localhost"
         canGoBack = view.canGoBack
     }
 
+    private func name(of view: WKWebView) -> String {
+        view === webView ? "Login window" : "Login popup"
+    }
+
+    // MARK: Navigation
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        isLoading = true
+        if webView === self.webView { isLoading = true }
         update(webView)
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        log?.info("\(name(of: webView)): redirected to \(LoginTrail.describe(webView.url))")
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        log?.info("\(name(of: webView)): \(LoginTrail.describe(webView.url))")
         update(webView)
+        popups[ObjectIdentifier(webView)]?.window.title = webView.url?.host ?? "Log In"
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         isLoading = false
         update(webView)
-        if !reportedLoad, let delegate = NSApp.delegate as? AppDelegate {
+        if !reportedLoad {
             reportedLoad = true
-            delegate.automation.snapshot("2-login", after: 0.8)
+            automation?.snapshot("2-login", after: 0.8)
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        isLoading = false
-        update(webView)
+        failed(webView, error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        isLoading = false
-        update(webView)
+        failed(webView, error)
     }
 
-    /// Links that would open a new window (for example "Log in with Facebook") open in place.
+    private func failed(_ webView: WKWebView, _ error: Error) {
+        if webView === self.webView { isLoading = false }
+        update(webView)
+        let error = error as NSError
+        // Cancelled loads and pages replaced by a newer navigation are part of normal browsing.
+        if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
+        if error.domain == "WebKitErrorDomain" && error.code == 102 { return }
+        let url = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        log?.warning("\(name(of: webView)) could not open \(LoginTrail.describe(url)): \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        log?.warning("\(name(of: webView)) stopped unexpectedly and was reloaded.")
+        webView.reload()
+    }
+
+    // MARK: Popups
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        webView.load(navigationAction.request)
-        return nil
+        // WebKit loads the request into the returned view itself, and only a view made from this
+        // configuration keeps its link to the page that opened it.
+        let popup = WKWebView(frame: .zero, configuration: configuration)
+        popup.navigationDelegate = self
+        popup.uiDelegate = self
+
+        let width = min(max(windowFeatures.width.map { CGFloat($0.doubleValue) } ?? 520, 360), 900)
+        let height = min(max(windowFeatures.height.map { CGFloat($0.doubleValue) } ?? 680, 400), 900)
+        let window = MainWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = navigationAction.request.url?.host ?? "Log In"
+        window.contentView = popup
+        window.delegate = self
+        if automation?.keepsWindowOffscreen == true {
+            window.allowsOffscreen = true
+            window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+            window.orderFront(nil)
+        } else {
+            if let parent = webView.window {
+                let frame = parent.frame
+                window.setFrameOrigin(NSPoint(x: frame.midX - width / 2 + 24, y: frame.midY - height / 2 - 24))
+            } else {
+                window.center()
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+        popups[ObjectIdentifier(popup)] = (popup, window)
+        log?.info("\(name(of: webView)) opened a popup: \(LoginTrail.describe(navigationAction.request.url))")
+        return popup
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        guard let popup = popups.removeValue(forKey: ObjectIdentifier(webView)) else { return }
+        log?.info("Login popup closed itself.")
+        popup.window.delegate = nil
+        popup.window.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let key = popups.first(where: { $0.value.window === window })?.key else { return }
+        popups[key]?.view.stopLoading()
+        popups.removeValue(forKey: key)
+        log?.info("Login popup was closed.")
+    }
+
+    // MARK: Page dialogs
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        log?.info("\(name(of: webView)): the page showed a message.")
+        if automation?.autoLogin == true { return }
+        let alert = dialog(message, frame)
+        alert.addButton(withTitle: "OK")
+        _ = await present(alert, over: webView)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        log?.info("\(name(of: webView)): the page asked for confirmation.")
+        if automation?.autoLogin == true { return true }
+        let alert = dialog(message, frame)
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        return await present(alert, over: webView) == .alertFirstButtonReturn
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
+        log?.info("\(name(of: webView)): the page asked for text.")
+        if automation?.autoLogin == true { return defaultText ?? "" }
+        let alert = dialog(prompt, frame)
+        let field = NSTextField(string: defaultText ?? "")
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        return await present(alert, over: webView) == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    private func dialog(_ message: String, _ frame: WKFrameInfo) -> NSAlert {
+        let alert = NSAlert()
+        let host = frame.securityOrigin.host
+        alert.messageText = host.isEmpty ? "This page says:" : "\(host) says:"
+        alert.informativeText = message
+        return alert
+    }
+
+    private func present(_ alert: NSAlert, over webView: WKWebView) async -> NSApplication.ModalResponse {
+        if let window = webView.window, window.attachedSheet == nil {
+            return await alert.beginSheetModal(for: window)
+        }
+        return alert.runModal()
     }
 }
 

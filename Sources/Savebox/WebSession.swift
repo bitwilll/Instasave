@@ -113,7 +113,16 @@ final class WebSession: NSObject, ObservableObject {
     // MARK: Web views
 
     func makeLoginWebView() -> WKWebView {
-        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 680), configuration: configuration())
+        let configuration = configuration()
+        // "Log in with Facebook" and Meta's Accounts Center open popups after a network request,
+        // which WebKit blocks by default because the click is no longer "fresh".
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let probe = LoginProbe(log: log)
+        configuration.userContentController.add(probe, contentWorld: .page, name: LoginProbe.name)
+        configuration.userContentController.addUserScript(
+            WKUserScript(source: LoginProbe.script(origin: environment.origin), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
+        )
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 680), configuration: configuration)
         view.allowsBackForwardNavigationGestures = true
         return view
     }

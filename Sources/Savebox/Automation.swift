@@ -11,6 +11,7 @@ import SaveboxCore
 ///   SAVEBOX_PACING=none     do not pause between API requests
 ///   SAVEBOX_SNAPSHOT_DIR    save PNG pictures of the window at each stage (window kept off screen)
 ///   SAVEBOX_EXIT_WHEN_DONE  quit after the first backup finishes
+///   SAVEBOX_LOG_FILE        while testing, write the log here (normally test runs keep no log file)
 @MainActor
 final class Automation {
     let environment: InstagramEnvironment
@@ -21,6 +22,7 @@ final class Automation {
     let exitWhenDone: Bool
     let snapshotDirectory: URL?
     let pacing: Pacing?
+    let logFile: URL?
     weak var delegate: AppDelegate?
     private var finished = false
 
@@ -38,6 +40,7 @@ final class Automation {
         exitWhenDone = variables["SAVEBOX_EXIT_WHEN_DONE"] == "1"
         snapshotDirectory = variables["SAVEBOX_SNAPSHOT_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         pacing = variables["SAVEBOX_PACING"] == "none" ? Pacing.none : nil
+        logFile = variables["SAVEBOX_LOG_FILE"].map { URL(fileURLWithPath: $0) }
     }
 
     var keepsWindowOffscreen: Bool { isTesting && snapshotDirectory != nil }

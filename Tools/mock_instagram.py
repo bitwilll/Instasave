@@ -8,10 +8,15 @@ It mimics what matters to Savebox, as observed on the real site in December 2026
     opaque `next_max_id` cursors containing + / = (so bad URL encoding breaks paging);
   * the GraphQL collections query (POST /api/graphql, `for (;;);` prefix, doc_id + fb_dtsg checked);
   * retired routes: /api/v1/collections/list/ answers 404 HTML, users/{id}/info answers 429;
-  * signed CDN-style media URLs that expire (403 "URL signature expired") and a deleted post.
+  * signed CDN-style media URLs that expire (403 "URL signature expired") and a deleted post;
+  * "Log in with Facebook" built the way Meta's popup flows work: the button fetches /oidc/state/
+    first and only then opens the Facebook window (so the popup has no fresh click behind it),
+    the "Facebook" page lives on another origin (localhost instead of 127.0.0.1) and answers
+    through window.opener, and the page asks confirm() before going in.
 
 Nothing here talks to the real Instagram. Usage:
-  python3 -I mock_instagram.py --port 8765 [--auto-login] [--video sample.mp4] [--cache DIR]
+  python3 -I mock_instagram.py --port 8765 [--auto-login [password|facebook]] [--video sample.mp4] [--cache DIR]
+  GET /__auto?mode=password|facebook|off switches how the login page signs itself in.
 """
 
 import argparse
@@ -20,6 +25,7 @@ import hashlib
 import json
 import os
 import random
+import secrets
 import shutil
 import struct
 import subprocess
@@ -56,6 +62,8 @@ state = {
     "requests": {},
     "problems": [],
     "first_media_hits": set(),
+    "oidc_states": set(),
+    "logins": {"password": 0, "facebook": 0},
     "lock": threading.Lock(),
 }
 
@@ -284,8 +292,42 @@ p{color:#8e8e8e;font-size:12px;text-align:center}</style></head>
 <h1>Instagram</h1><p>Local test server — not the real Instagram</p>
 <input name="email" placeholder="Phone number, username or email" autocomplete="username">
 <input name="pass" type="password" placeholder="Password" autocomplete="current-password">
-<button type="submit">Log in</button></form>
-<script>__AUTO__</script></body></html>"""
+<button type="submit">Log in</button>
+<button type="button" id="fb_login">Log in with Facebook</button><p id="msg"></p></form>
+<script>__FACEBOOK__</script><script>__AUTO__</script></body></html>"""
+
+FACEBOOK_SCRIPT = """document.getElementById('fb_login').addEventListener('click', async function () {
+  var r = await fetch('/oidc/state/', {method: 'POST'});
+  var state = (await r.json()).state;
+  var fbHost = location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+  var url = location.protocol + '//' + fbHost + ':' + location.port + '/fb/dialog?state=' + encodeURIComponent(state)
+    + '&return_origin=' + encodeURIComponent(location.origin);
+  if (!window.open(url, 'fb_login', 'width=480,height=600'))
+    document.getElementById('msg').textContent = 'The Facebook window was blocked.';
+});
+window.addEventListener('message', async function (e) {
+  if (!e.data || e.data.type !== 'fb_code') return;
+  var r = await fetch('/oidc/verifystate/', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'code=' + encodeURIComponent(e.data.code) + '&state=' + encodeURIComponent(e.data.state)});
+  var data = await r.json();
+  if (data.is_csrf_verified && data.authenticated && confirm('Continue as @mock.saver?')) location.href = '/';
+  else document.getElementById('msg').textContent = 'Facebook login did not finish.';
+});"""
+
+FACEBOOK_DIALOG = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Facebook (test)</title>
+<style>body{font:15px -apple-system,sans-serif;text-align:center;padding-top:60px}
+button{padding:9px 16px;border:0;border-radius:6px;background:#1877f2;color:#fff;font-weight:600}</style></head>
+<body><h1>facebook</h1><p>Local test server — not the real Facebook</p>
+<button id="go">Continue as Mock Saver</button><p id="msg"></p>
+<script>var q = new URLSearchParams(location.search);
+document.getElementById('go').onclick = function () {
+  if (!window.opener) { document.getElementById('msg').textContent = 'The Instagram window that opened this login is gone.'; return; }
+  window.opener.postMessage({type: 'fb_code', code: 'mock-fb-code', state: q.get('state')}, q.get('return_origin'));
+  window.close();
+};</script><script>__AUTO__</script></body></html>"""
+
+AUTO_FACEBOOK_SCRIPT = "setTimeout(function(){document.getElementById('fb_login').click();}, 2500);"
+AUTO_FACEBOOK_DIALOG_SCRIPT = "setTimeout(function(){document.getElementById('go').click();}, 1000);"
 
 AUTO_SCRIPT = """setTimeout(function(){var f=document.getElementById('login_form');
 f.email.value='test-account';f.pass.value='not-a-real-password';f.submit();}, 2500);"""
@@ -311,6 +353,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         return {k: v.value for k, v in jar.items()}
+
+    def session_cookies(self):
+        return [
+            ("Set-Cookie", f"sessionid={SESSION}; Path=/; Max-Age=31536000; HttpOnly"),
+            ("Set-Cookie", f"ds_user_id={USER_ID}; Path=/; Max-Age=7776000"),
+            ("Set-Cookie", "csrftoken=mockcsrf456; Path=/; Max-Age=31536000"),
+        ]
 
     def signed_in(self):
         return self.cookies().get("sessionid") == SESSION
@@ -359,15 +408,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/robots.txt":
             return self.send(200, "User-agent: *\nDisallow: /\n", "text/plain")
         if path in ("/accounts/login/", "/accounts/login"):
-            page = LOGIN_PAGE.replace("__AUTO__", AUTO_SCRIPT if self.server.auto_login else "")
+            auto = {"password": AUTO_SCRIPT, "facebook": AUTO_FACEBOOK_SCRIPT}.get(self.server.auto_login, "")
+            page = LOGIN_PAGE.replace("__FACEBOOK__", FACEBOOK_SCRIPT).replace("__AUTO__", auto)
             return self.send(200, page, headers=[("Set-Cookie", "csrftoken=mockcsrf123; Path=/; Max-Age=31536000")])
         if path == "/":
             if not self.signed_in():
                 return self.redirect("/accounts/login/")
             return self.send(200, self.home_page())
+        if path == "/fb/dialog":
+            auto = AUTO_FACEBOOK_DIALOG_SCRIPT if self.server.auto_login == "facebook" else ""
+            return self.send(200, FACEBOOK_DIALOG.replace("__AUTO__", auto))
+        if path == "/__auto":
+            self.server.auto_login = (query.get("mode") or ["off"])[0]
+            return self.json(200, {"auto_login": self.server.auto_login})
         if path == "/__stats":
             with state["lock"]:
-                return self.json(200, {"requests": state["requests"], "problems": state["problems"]})
+                return self.json(200, {"requests": state["requests"], "problems": state["problems"], "logins": state["logins"]})
         if path == "/__expected":
             return self.json(200, self.expected())
         if path.startswith("/cdn/"):
@@ -417,11 +473,24 @@ class Handler(BaseHTTPRequestHandler):
         form = parse_qs(self.rfile.read(length).decode(), keep_blank_values=True)
         note("POST " + url.path)
         if url.path in ("/accounts/login/ajax/", "/accounts/login/"):
-            return self.redirect("/", headers=[
-                ("Set-Cookie", f"sessionid={SESSION}; Path=/; Max-Age=31536000; HttpOnly"),
-                ("Set-Cookie", f"ds_user_id={USER_ID}; Path=/; Max-Age=7776000"),
-                ("Set-Cookie", "csrftoken=mockcsrf456; Path=/; Max-Age=31536000"),
-            ])
+            with state["lock"]:
+                state["logins"]["password"] += 1
+            return self.redirect("/", headers=self.session_cookies())
+        if url.path == "/oidc/state/":
+            token = secrets.token_urlsafe(24)
+            with state["lock"]:
+                state["oidc_states"].add(token)
+            return self.json(200, {"state": token, "status": "ok"})
+        if url.path == "/oidc/verifystate/":
+            field = lambda name: (form.get(name) or [""])[0]
+            with state["lock"]:
+                verified = field("state") in state["oidc_states"]
+                state["oidc_states"].discard(field("state"))
+                if verified and field("code") == "mock-fb-code":
+                    state["logins"]["facebook"] += 1
+                    return self.json(200, {"is_csrf_verified": True, "authenticated": True, "id_token": "mock", "access_token": "mock"},
+                                     headers=self.session_cookies())
+            return self.json(200, {"is_csrf_verified": verified, "authenticated": False, "id_token": None, "access_token": None})
         if not self.signed_in():
             return self.json(200, {"error": 1357001, "errorSummary": "Please log in to continue."}, prefix="for (;;);")
         if url.path == "/api/v1/web/accounts/logout/ajax/":
@@ -528,7 +597,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--auto-login", action="store_true", help="the login page submits itself after 2.5 s")
+    parser.add_argument("--auto-login", nargs="?", const="password", default="off", choices=["off", "password", "facebook"],
+                        help="the login page signs itself in after 2.5 s, with the password form or through Facebook")
     parser.add_argument("--video", help="an .mp4 file served for every video")
     parser.add_argument("--cache", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".mock-cache"))
     parser.add_argument("--delay", type=float, default=0.05, help="seconds to wait before serving each media file")

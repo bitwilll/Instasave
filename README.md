@@ -12,7 +12,8 @@ your password. It keeps the session cookie in its web view, the same way Safari 
 1. Open `dist/Savebox.app`. The first time, macOS may say it can't verify the developer: right-click the app,
    choose **Open**, then confirm. You only need to do this once.
 2. Click **Log In to Instagram** and sign in as you normally would. Two-factor codes, "Log in with Facebook"
-   and security checks all work in that window.
+   and security checks all work in that window. Facebook and Meta's Accounts Center may open a second,
+   smaller window. Finish the steps there and it closes on its own.
 3. Click **Back Up Now** (⌘B). The first backup lists everything you've saved and downloads it. After that,
    each backup only looks at the newest saves and fetches what's new.
 
@@ -67,8 +68,9 @@ Tools/e2e.sh                # full end-to-end run against a local fake Instagram
 ```
 
 `Tools/e2e.sh` starts `Tools/mock_instagram.py`, a local stand-in for Instagram with fake accounts, posts,
-collections, expiring links, deleted posts and GraphQL. It then runs the app against the mock twice, off
-screen, and checks every file. Your Instagram account is never involved. Screenshots of each screen are saved
+collections, expiring links, deleted posts, GraphQL and a popup-based "Log in with Facebook". It then
+runs the app against the mock twice, off screen: the first time it logs in with a password, the second
+time through the Facebook popup. It checks every file after each run. Your Instagram account is never involved. Screenshots of each screen are saved
 in the work folder that the script prints at the end.
 
 The app is signed ad hoc, which is enough to run it on the Mac that built it. To give it to someone else,
@@ -87,3 +89,6 @@ sign it with a Developer ID and notarize it.
   for that post and tries again.
 
 Logs are written to `~/Library/Logs/Savebox/savebox.log`, and you can view them under **Window ▸ Activity** (⌥⌘L).
+If a login ends back on Instagram's login page, the log shows each page the login passed through and what
+Instagram answered at each step. It records addresses without their query values, and yes/no answers
+without tokens, so it is safe to share.
