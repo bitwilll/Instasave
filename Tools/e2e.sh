@@ -7,7 +7,7 @@
 # logs in with a Facebook account linked to several Instagram accounts through Savebox's account list.
 # A fifth keeps only Recipes and Unsorted on the Mac and checks that nothing else was downloaded.
 # An eighth asks for a second folder while the first is still syncing: both must download in that
-# one sync.
+# one sync. Refresh is pressed during it too, and must bring the folder numbers up to date.
 # A sixth and seventh break one post's files on the mock: the post must be recorded under Failed to
 # Download with a reason, and trying the failed posts again must download just its missing files.
 #
@@ -33,6 +33,7 @@ run_app() {   # $1 = snapshot folder
   SAVEBOX_AUTOLOGIN=1 SAVEBOX_AUTORUN=1 SAVEBOX_PACING=none SAVEBOX_EXIT_WHEN_DONE=1 \
   SAVEBOX_SNAPSHOT_DIR="$1" SAVEBOX_LOG_FILE="$1.log" SAVEBOX_EXIT_ON_LOGIN_NOTICE="${EXIT_ON_NOTICE:-}" \
   SAVEBOX_RETRY_FAILED="${RETRY_FAILED:-}" SAVEBOX_ADD_DURING_SYNC="${ADD_DURING_SYNC:-}" \
+  SAVEBOX_REFRESH_DURING_SYNC="${REFRESH_DURING_SYNC:-}" \
   "$APP" > "$WORK/app.log" 2>&1 &
   local pid=$! waited=0
   while kill -0 "$pid" 2>/dev/null; do
@@ -145,6 +146,12 @@ curl -s -o /dev/null "http://127.0.0.1:$PORT/__break"
 BACKUP_DIR="$WORK/backup-failed" RETRY_FAILED=1 run_app "$WORK/snapshots-7"
 python3 -I Tools/check_failed.py "$WORK/backup-failed" "http://127.0.0.1:$PORT" retried "$WORK/snapshots-7.log" "$WORK/broken-post.txt"
 echo "== a folder chosen while another is syncing joins the same sync"
-BACKUP_DIR="$WORK/backup-added" KEEP_OFFLINE="Recipes" ADD_DURING_SYNC="Design: Inspiration" run_app "$WORK/snapshots-8"
+# Downloads are slowed so the sync lasts a few seconds. During it, the mock starts reporting 7 more
+# posts in every collection and Refresh is pressed: the folder numbers must follow.
+curl -s -o /dev/null "http://127.0.0.1:$PORT/__delay?s=1.2"
+BACKUP_DIR="$WORK/backup-added" KEEP_OFFLINE="Recipes" ADD_DURING_SYNC="Design: Inspiration" \
+  REFRESH_DURING_SYNC="/__bump?by=7" run_app "$WORK/snapshots-8"
+curl -s -o /dev/null "http://127.0.0.1:$PORT/__bump?by=0"
+curl -s -o /dev/null "http://127.0.0.1:$PORT/__delay?s=0.3"
 python3 -I Tools/check_added.py "$WORK/backup-added" "http://127.0.0.1:$PORT" "$WORK/snapshots-8.log"
 echo "Work folder: $WORK"

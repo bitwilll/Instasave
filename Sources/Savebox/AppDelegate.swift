@@ -284,7 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(backUpNow(_:)), #selector(backUpFull(_:)):
             return model.isSignedIn && !model.isBackingUp
         case #selector(refresh(_:)):
-            return model.isSignedIn && !model.isBackingUp && !model.refreshingCollections
+            return model.isSignedIn && !model.refreshingCollections
         case #selector(retryFailed(_:)):
             return model.isSignedIn && !model.isRetrying && !model.failedPostIDs.isEmpty
         case #selector(chooseFolders(_:)):

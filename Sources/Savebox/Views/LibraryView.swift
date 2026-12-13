@@ -75,6 +75,7 @@ struct LibraryToolbar: ToolbarContent {
             .help("Account")
 
             if model.isBackingUp {
+                RefreshButton()
                 if !model.isRetrying {
                     Button {
                         model.chooseFolders()
@@ -93,13 +94,7 @@ struct LibraryToolbar: ToolbarContent {
                 .disabled(model.isStopping)
                 .help("Stop. Nothing downloaded is lost.")
             } else {
-                Button {
-                    model.refresh()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .help("Read your folders and their counts from Instagram again. Nothing is downloaded.")
-                .disabled(model.refreshingCollections)
+                RefreshButton()
                 if model.keptCollectionIDs.isEmpty {
                     Button {
                         model.chooseFolders()
@@ -126,6 +121,29 @@ struct LibraryToolbar: ToolbarContent {
                 }
             }
         }
+    }
+}
+
+/// Reads every folder's numbers from Instagram again; a spinner shows while it does.
+struct RefreshButton: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Button {
+            model.refresh()
+        } label: {
+            if model.refreshingCollections {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 18, height: 18)
+            } else {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+        }
+        .help(model.isBackingUp
+              ? "Update the numbers for every folder from Instagram. The sync carries on."
+              : "Read your folders and their numbers from Instagram again. Nothing is downloaded.")
+        .disabled(model.refreshingCollections)
     }
 }
 
@@ -770,6 +788,20 @@ struct StatusBar: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
+                if model.refreshingCollections {
+                    Text("Updating folder numbers…")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let refreshed = model.refreshedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        // Shown for a few seconds after Refresh, so it is clear the numbers are new.
+                        if context.date.timeIntervalSince(refreshed) < 6 {
+                            Label("Folder numbers updated", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                        }
+                    }
+                }
                 Text(counts(progress))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)

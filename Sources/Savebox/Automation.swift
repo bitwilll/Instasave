@@ -15,6 +15,8 @@ import SaveboxCore
 ///   SAVEBOX_EXIT_ON_LOGIN_NOTICE=1  quit once the login window explains a failed Facebook login
 ///   SAVEBOX_ADD_DURING_SYNC=a   once the sync has started, also download this collection (by name), as if
 ///                               "Download This Folder" were pressed while the sync is running
+///   SAVEBOX_REFRESH_DURING_SYNC=/path   once the sync has started, request this path on the test server
+///                               (it changes the counts it reports), then press Refresh
 ///   SAVEBOX_RETRY_FAILED=1  with SAVEBOX_AUTORUN, try the failed posts again instead of updating
 ///   SAVEBOX_KEEP_OFFLINE=a,b    with SAVEBOX_AUTORUN, keep these collections (names, or "Unsorted") on the
 ///                               Mac before updating, as if chosen in the folder chooser
@@ -33,7 +35,9 @@ final class Automation {
     let keepOffline: [String]?
     let retryFailed: Bool
     let addDuringSync: String?
+    let refreshDuringSync: String?
     private var addedDuringSync = false
+    private var refreshedDuringSync = false
     weak var delegate: AppDelegate?
     private var finished = false
 
@@ -55,6 +59,7 @@ final class Automation {
         exitOnLoginNotice = variables["SAVEBOX_EXIT_ON_LOGIN_NOTICE"] == "1"
         retryFailed = variables["SAVEBOX_RETRY_FAILED"] == "1"
         addDuringSync = variables["SAVEBOX_ADD_DURING_SYNC"].flatMap { $0.isEmpty ? nil : $0 }
+        refreshDuringSync = isTesting ? variables["SAVEBOX_REFRESH_DURING_SYNC"].flatMap { $0.isEmpty ? nil : $0 } : nil
         keepOffline = variables["SAVEBOX_KEEP_OFFLINE"].flatMap { $0.isEmpty ? nil : $0.split(separator: ",").map { String($0) } }
     }
 
@@ -90,6 +95,15 @@ final class Automation {
                 guard let model = self?.delegate?.model,
                       let record = model.manifest?.collections.first(where: { $0.name == name }) else { return }
                 model.setKeepOffline(record, true, startNow: true)
+            }
+        }
+        if let path = refreshDuringSync, !refreshedDuringSync {
+            refreshedDuringSync = true
+            let url = URL(string: path, relativeTo: environment.baseURL) ?? environment.baseURL
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                URLSession.shared.dataTask(with: url) { _, _, _ in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.delegate?.model.refresh() } }
+                }.resume()
             }
         }
     }

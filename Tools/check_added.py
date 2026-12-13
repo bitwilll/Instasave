@@ -4,7 +4,9 @@
   check_added.py <backup folder> <mock base URL> <app log>
 
 Recipes was kept from the start and "Design: Inspiration" was added once the sync was running.
-Both must be complete, from one sync, and nothing else may have been downloaded.
+Both must be complete, from one sync, and nothing else may have been downloaded. Refresh was
+pressed during the sync after the mock began reporting 7 more posts per collection; the index
+must hold the new numbers.
 """
 import json
 import os
@@ -37,6 +39,17 @@ def main():
             failures.append(f"{name} is not complete ({len(files(name))} of {len(by_name[name]['files'])} files)")
     if files("Travel / 2026"):
         failures.append("Travel, which was never chosen, has files")
+    # Refresh was pressed during the sync, after Instagram began reporting 7 more posts per folder.
+    refreshed = next((i for i, line in enumerate(lines) if "Refreshed the folder counts from Instagram" in line and "during the sync" in line), None)
+    finished = next((i for i, line in enumerate(lines) if "Backup finished" in line), None)
+    if refreshed is None or finished is None or refreshed > finished:
+        failures.append("Refresh did not update the folder numbers while the sync was running")
+    counts = {c["name"]: c.get("remoteCount") for c in manifest["collections"]}
+    for name in ("Recipes", "Design: Inspiration", "Travel / 2026"):
+        want = by_name[name]["posts"] + 7
+        if counts.get(name) != want:
+            failures.append(f"{name}: the index says Instagram holds {counts.get(name)} posts after Refresh, expected {want}")
+    print(f"   numbers after Refresh: " + ", ".join(f"{n} {len(files(n))} / {counts.get(n)}" for n in ("Recipes", "Design: Inspiration", "Travel / 2026")))
     kept = sorted(c["name"] for c in manifest["collections"] if c.get("keepOffline"))
     print(f"   one sync; kept on the Mac: {kept}; Recipes {len(files('Recipes'))} files, Design {len(files('Design: Inspiration'))} files")
     if failures:

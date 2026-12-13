@@ -116,6 +116,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var sorting: (done: Int, total: Int)?
     @Published private(set) var lastSortMessage: String?
     @Published private(set) var refreshingCollections = false
+    /// When the Refresh button last brought the folder numbers up to date.
+    @Published private(set) var refreshedAt: Date?
 
     private var backupTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -309,10 +311,12 @@ final class AppModel: ObservableObject {
             logIn()
             return
         }
-        guard !isBackingUp else { return }
-        recentCollections = nil
-        lastSummary = nil
-        lastSortMessage = nil
+        // Works during a sync too: the numbers are read again while the sync carries on.
+        if !isBackingUp {
+            recentCollections = nil
+            lastSummary = nil
+            lastSortMessage = nil
+        }
         refreshCollections(announce: true)
         guard let id = selection, let record = manifest?.collection(id) else { return }
         switch record.kind {
@@ -412,26 +416,45 @@ final class AppModel: ObservableObject {
 
     /// Reads the list of collections (and how many posts each holds) from Instagram, without
     /// listing or downloading posts, so folders can be chosen before anything is downloaded.
+    ///
+    /// With `announce` (the Refresh button) it also runs during a sync, and every folder's numbers
+    /// in the sidebar and the folder header are brought up to date: how many posts Instagram
+    /// holds, and how many of them are on this Mac.
     func refreshCollections(announce: Bool = false) {
-        guard isSignedIn, !isBackingUp, libraryRoot != nil, !refreshingCollections else { return }
+        guard isSignedIn, libraryRoot != nil, !refreshingCollections, announce || !isBackingUp else { return }
         refreshingCollections = true
         Task {
             defer { refreshingCollections = false }
             do {
-                let list = try await api.collections()
-                recentCollections = (list, Date())
-                guard !isBackingUp else { return }
+                // The button answers quickly, at the pace used for viewing.
+                let list = try await (announce ? browseAPI : api).collections()
+                if !isBackingUp { recentCollections = (list, Date()) }
+                guard announce || !isBackingUp else { return }
+                let before = Dictionary((manifest?.collections ?? []).map { ($0.id, $0.remoteCount) }, uniquingKeysWith: { first, _ in first })
                 try await store.syncCollections(list.collections, authoritative: list.isComplete)
-                await sortRecordedPosts()
-                if announce {
-                    let folders = list.collections.filter { $0.kind == .named }.count
-                    lastSortMessage = "Refreshed from Instagram: \(folders) collection\(folders == 1 ? "" : "s"). Nothing was downloaded."
+                if isBackingUp {
+                    // The sync files posts into folders itself; only the numbers are taken over.
+                    manifest = await store.snapshot()
+                } else {
+                    await sortRecordedPosts()
                 }
+                guard announce else { return }
+                let folders = list.collections.filter { $0.kind == .named }.count
+                let changed = (manifest?.collections ?? []).filter { before[$0.id] != .some($0.remoteCount) }.count
+                refreshedAt = Date()
+                log.info("Refreshed the folder counts from Instagram: \(folders) collection(s), \(changed) changed\(isBackingUp ? ", during the sync" : "").")
+                guard list.isComplete else {
+                    lastSortMessage = "Instagram didn't return the folder list just now. The numbers on this Mac are up to date; try Refresh again in a moment."
+                    return
+                }
+                lastSortMessage = "Refreshed from Instagram: \(folders) collection\(folders == 1 ? "" : "s")"
+                    + (changed == 0 ? ", no numbers changed" : ", \(changed) with new numbers")
+                    + ". Nothing was downloaded."
             } catch {
                 log.warning("Could not read your collections from Instagram: \(error.localizedDescription)")
                 if announce {
                     lastSortMessage = nil
-                    handle(error, duringBackup: false)
+                    if !isBackingUp { handle(error, duringBackup: false) }
                 }
             }
         }

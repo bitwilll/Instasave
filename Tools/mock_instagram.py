@@ -25,6 +25,8 @@ It mimics what matters to Savebox, as observed on the real site in December 2026
 Nothing here talks to the real Instagram. Usage:
   python3 -I mock_instagram.py --port 8765 [--auto-login [password|facebook]] [--video sample.mp4] [--cache DIR]
   GET /__auto?mode=password|facebook|facebook-unlinked|facebook-multi|off switches how the login page signs itself in.
+  GET /__delay?s=N makes every file download take N seconds (a slower sync, to act during it).
+  GET /__bump?by=N makes every collection report N more posts than it has (for testing Refresh).
   GET /__break?post=N makes every file of dataset post N fail to download (even with fresh links);
   GET /__break clears that. /__expected then names the broken post's pk under "broken".
 """
@@ -546,6 +548,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/__auto":
             self.server.auto_login = (query.get("mode") or ["off"])[0]
             return self.json(200, {"auto_login": self.server.auto_login})
+        if path == "/__delay":
+            self.server.delay = float((query.get("s") or ["0.3"])[0])
+            return self.json(200, {"delay": self.server.delay})
+        if path == "/__bump":
+            # As if more posts were saved on Instagram: every collection reports this many more.
+            self.server.bump = int((query.get("by") or ["0"])[0])
+            return self.json(200, {"bump": self.server.bump})
         if path == "/__break":
             wanted = query.get("post")
             self.server.broken = {POSTS[int(n)]["pk"] for n in wanted} if wanted else set()
@@ -710,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
         first = min(int(variables.get("first") or 12), 3)   # small pages, to exercise paging
         types = variables.get("collection_types") or []
         nodes = [{"__typename": "IGAllMediaAutoCollection", "collection_id": "ALL_MEDIA_AUTO_COLLECTION",
-                  "collection_name": "All posts", "collection_media_count": len(POSTS),
+                  "collection_name": "All posts", "collection_media_count": len(POSTS) + self.server.bump,
                   "cover_media_list": [{"id": "x", "image_versions2": {"candidates": [{"url": self.base + "/cdn/cover.jpg"}]}}],
                   "id": "all"}]
         if "AUDIO_AUTO_COLLECTION" in types:
@@ -718,7 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                           "collection_name": "Audio", "cover_audio_list": [], "id": "audio"})
         for c in COLLECTIONS:
             nodes.append({"__typename": "MediaCollection", "collection_id": c["id"], "collection_name": c["name"],
-                          "collection_media_count": len(c["members"]), "cover_media": None, "id": c["id"]})
+                          "collection_media_count": len(c["members"]) + (self.server.bump if c["members"] else 0), "cover_media": None, "id": c["id"]})
         start = int(variables.get("after") or 0)
         page = nodes[start:start + first]
         has_next = start + first < len(nodes)
@@ -812,6 +821,7 @@ def main():
     server.media = Media(args.cache, args.video)
     server.delay = args.delay
     server.broken = set()
+    server.bump = 0
     server.verbose = args.verbose
     print(f"mock instagram listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
     try:
