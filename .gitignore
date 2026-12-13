@@ -1,0 +1,12 @@
+.build/
+.build-*/
+build/
+dist/
+*.xcodeproj/
+xcuserdata/
+.swiftpm/
+DerivedData/
+.DS_Store
+__pycache__/
+*.pyc
+Tools/.mock-cache/
